@@ -114,8 +114,19 @@ if [ -n "$up" ]; then
   [ $fail = 0 ] && echo "served:   matches $TARGET"
 fi
 sleep 2
-bad=$(journalctl -u "$UNIT" --since "$SINCE" --no-pager -o cat | grep -E '\[(WARN|ERROR)\]|Traceback' || true)
-[ -z "$bad" ] && echo "log:      clean" || { echo "log:      problems since the restart:"; echo "$bad" | head -10; fail=1; }
+# awk returns success on a clean journal and consumes the entire stream,
+# so pipefail reports an actual journalctl error (including a partial read).
+if ! bad=$(journalctl -u "$UNIT" --since "$SINCE" --no-pager -o cat |
+           awk '/\[(WARN|ERROR)\]|Traceback/ { if (++n <= 10) print }'); then
+  echo "log:      could not read the service journal"
+  fail=1
+elif [ -n "$bad" ]; then
+  echo "log:      problems since the restart:"
+  echo "$bad"
+  fail=1
+else
+  echo "log:      clean"
+fi
 
 if [ $fail = 0 ]; then echo "DEPLOYED $NOW"; else echo "DEPLOY HAS PROBLEMS - roll back with: sudo $0 rollback"; fi
 exit $fail

@@ -58,6 +58,10 @@ class TestDeploymentRevisions(unittest.TestCase):
                                 env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
 
+    def test_unavailable_journal_fails_verification(self):
+        (self.commands / 'journalctl').write_text('#!/bin/sh\nexit 23\n')
+        self.deploy(success=False)
+
     def test_same_release_then_rollback(self):
         self.deploy()
         self.deploy()
