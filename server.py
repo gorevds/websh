@@ -77,6 +77,7 @@ import termios
 import time
 import urllib.parse
 import uuid
+import zlib
 from collections import OrderedDict
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from threading import Thread, Lock, RLock, Event, BoundedSemaphore
@@ -1945,6 +1946,7 @@ def config_public():
         # A page can share one waiting output request across any number
         # of panes instead of exhausting HTTP/1.x's per-origin sockets.
         "output_batch": True,
+        "download_verified": 1,
         # Sealed channel: whether this server can open one, and the
         # fingerprint of its identity key (the browser pins it on first
         # use and shows it next to the setting).
@@ -6889,6 +6891,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": msg}, 404)
             return
 
+        verified = params.get("verified", [""])[0] == "1"
         filename = path.rsplit("/", 1)[-1] or "download"
         safe_name = urllib.parse.quote(filename, safe="")
         content_length = None
@@ -6908,17 +6911,19 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Type", "application/vnd.websh.download; version=1"
+                         if verified else "application/octet-stream")
         self.send_header(
             "Content-Disposition",
             "attachment; filename*=UTF-8''" + safe_name,
         )
         if content_length is not None:
-            self.send_header("Content-Length", str(content_length))
+            self.send_header("X-Websh-Size" if verified else "Content-Length", str(content_length))
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
 
         result = "ok"
+        checksum = 0
         try:
             BUF = 256 * 1024
             sent = 0
@@ -6937,13 +6942,16 @@ class Handler(BaseHTTPRequestHandler):
                     # Content-Length would corrupt the HTTP stream (the
                     # client reads them as the next response); send what
                     # was announced and stop.
+                    if verified:
+                        result = "changed"
+                        proc.kill()
+                        break
                     chunk = chunk[:content_length - sent]
                     self.wfile.write(chunk)
                     self.wfile.flush()
                     sent += len(chunk)
                     proc.kill()
                     break
-                sent += len(chunk)
                 # Hard ceiling on bytes actually streamed. The upfront 413
                 # only fires when stat reported a size; when stat failed
                 # (header was "OK\t-1") content_length is None and that
@@ -6952,14 +6960,19 @@ class Handler(BaseHTTPRequestHandler):
                 # pin this worker. Abort once we cross the cap regardless of
                 # whether the size was known — the client gets a truncated
                 # download, which is the right outcome for an over-cap file.
-                if sent > MAX_DOWNLOAD_SIZE:
+                if sent + len(chunk) > MAX_DOWNLOAD_SIZE:
                     _log("WARN", "download exceeded MAX_DOWNLOAD_SIZE, "
                          "aborting sid={} path={}".format(sid, path))
                     result = "over_cap"
                     proc.kill()
                     break
-                self.wfile.write(chunk)
+                if verified:
+                    checksum = zlib.crc32(chunk, checksum)
+                    self.wfile.write(struct.pack("!I", len(chunk)) + chunk)
+                else:
+                    self.wfile.write(chunk)
                 self.wfile.flush()
+                sent += len(chunk)
                 # Multi-GB downloads can outlast SESSION_TIMEOUT; without
                 # this stamp the cleanup loop would close the master
                 # mid-stream and the side-channel ssh would die with it.
@@ -6975,9 +6988,19 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             proc.stdout.close()
             try:
-                proc.wait(timeout=5)
+                status = proc.wait(timeout=5)
+                if verified and status != 0 and result == "ok":
+                    result = "ssh_error"
             except subprocess.TimeoutExpired:
                 _kill_reap(proc)
+                if result == "ok":
+                    result = "timeout"
+        if verified and result == "ok":
+            try:
+                self.wfile.write(struct.pack("!IQI", 0, sent, checksum))
+                self.wfile.flush()
+            except OSError:
+                result = "client_gone"
         session.last_activity = time.time()
         # Audit the transfer so bulk exfiltration through a logged-in
         # session is visible to WEBSH_ACCESS_LOG / fail2ban. `bytes` is the

@@ -381,7 +381,7 @@ function proxy_download($url) {
                 $sent_headers = true;
                 return $len;
             }
-            if (preg_match('#^(Content-Type|Content-Length|Content-Disposition|Cache-Control):#i', $h)) {
+            if (preg_match('#^(Content-Type|Content-Length|Content-Disposition|Cache-Control|X-Websh-Size):#i', $h)) {
                 header($h);
             }
             return $len;

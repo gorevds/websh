@@ -8430,6 +8430,53 @@ function triggerDownload(id) {
   showFileBrowser(id);
 }
 
+const downloadCrcTable = Uint32Array.from({length: 256}, (_, i) => {
+  let crc = i;
+  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  return crc;
+});
+
+// The framed body runs inside both raw HTTP and the sealed channel. Read
+// at most one server frame ahead, including when a proxy splits a header.
+async function* verifiedDownloadChunks(reader, expectedSize) {
+  let buf = new Uint8Array(0), offset = 0;
+  async function take(n) {
+    let bytes = new Uint8Array(n);
+    let pos = 0;
+    while (pos < n) {
+      if (offset === buf.length) {
+        let part = await reader.read();
+        if (part.done) throw new Error('Download interrupted before completion');
+        buf = part.value;
+        offset = 0;
+      }
+      let count = Math.min(n - pos, buf.length - offset);
+      bytes.set(buf.subarray(offset, offset + count), pos);
+      pos += count;
+      offset += count;
+    }
+    return bytes;
+  }
+  let crc = 0xffffffff, size = 0;
+  for (;;) {
+    let n = new DataView((await take(4)).buffer).getUint32(0);
+    if (!n) break;
+    if (n > 256 * 1024 || size + n > MAX_DOWNLOAD_BYTES)
+      throw new Error('Invalid download frame size');
+    let data = await take(n);
+    for (let i = 0; i < n; i++) crc = (crc >>> 8) ^ downloadCrcTable[(crc ^ data[i]) & 255];
+    size += n;
+    yield data;
+  }
+  let end = new DataView((await take(12)).buffer);
+  let count = end.getUint32(0) * 4294967296 + end.getUint32(4);
+  if (size !== count || (expectedSize !== null && size !== expectedSize) ||
+      ((crc ^ 0xffffffff) >>> 0) !== end.getUint32(8))
+    throw new Error('Download size or checksum mismatch');
+  if (offset !== buf.length || !(await reader.read()).done)
+    throw new Error('Unexpected data after download completion');
+}
+
 // Resolves true when the file has been saved, false on any failure or
 // cancellation - fbBulkDownload chains the queue on it. o.settleDelay
 // shortens how long the finished transfer stays on the pane bar so the
@@ -8444,19 +8491,24 @@ function startFastDownload(id, path, o) {
   showUploadProgress(p);
   updatePaneBadge(p);
 
+  let verified = !!(serverConfig && serverConfig.download_verified);
   let url = API + '?action=download&session_id=' + encodeURIComponent(p.sid) +
-            '&path=' + encodeURIComponent(path);
+            '&path=' + encodeURIComponent(path) + (verified ? '&verified=1' : '');
   return apiFetch(url, {signal: ctrl.signal})
     .then(resp => {
       if (!resp.ok) {
         return resp.json().then(e => { throw new Error(e.error || 'failed'); });
       }
-      let total = parseInt(resp.headers.get('Content-Length') || '0', 10);
+      if (verified && !/^application\/vnd\.websh\.download\s*;\s*version=1$/i.test(
+          resp.headers.get('Content-Type') || '')) throw new Error('Verified download format unavailable');
+      let sizeHeader = resp.headers.get(verified ? 'X-Websh-Size' : 'Content-Length');
+      let total = sizeHeader === null ? null : Number(sizeHeader);
       if (total > MAX_DOWNLOAD_BYTES) {
         throw new Error('file too large (' + (total / 1048576).toFixed(0) + ' MB)');
       }
       let chunks = [], received = 0;
       let reader = resp.body.getReader();
+      let frames = verified ? verifiedDownloadChunks(reader, total) : null;
       // Cache the progress nodes once. pump() runs per stream chunk, so
       // re-querying three selectors every chunk is needless DOM work on a
       // large download; the nodes are stable for the pane's lifetime.
@@ -8465,8 +8517,11 @@ function startFastDownload(id, path, o) {
       let progText = p.el && p.el.querySelector(
         '[data-upload-progress] .upload-progress-text');
       function pump() {
-        return reader.read().then(({done, value}) => {
-          if (done) return;
+        return (frames ? frames.next() : reader.read()).then(({done, value}) => {
+          if (done) {
+            if (total !== null && received !== total) throw new Error('Download size mismatch');
+            return;
+          }
           if (!p.download || p.download.cancelled) { reader.cancel(); return; }
           chunks.push(value);
           received += value.length;
@@ -8505,6 +8560,7 @@ function startFastDownload(id, path, o) {
       });
     })
     .catch(e => {
+      ctrl.abort();
       if (p.download && !p.download.cancelled)
         return finishDownload(p, false, e.message || 'download failed', settleDelay)
           .then(() => false);

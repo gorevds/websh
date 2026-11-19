@@ -353,6 +353,17 @@ Gated server-side: `501` when the vault is unavailable (no
 endpoints also share the connect-class per-IP rate limit →
 `429 {"error": "too many requests"}`.
 
+Clients seeing `download_verified: 1` in config can request
+`verified=1`. The response type is `application/vnd.websh.download; version=1`.
+Each frame starts with a four-byte big-endian data length (1 to 262144)
+followed by those file bytes. A zero length introduces the final
+eight-byte unsigned size and four-byte IEEE CRC32, both big-endian.
+The server emits the final frame only after the remote command exits
+successfully and the transfer satisfies its size limits. The body then
+ends. A missing final frame, trailing data, or a size or CRC mismatch
+fails the download. Optional `X-Websh-Size` carries the original size
+for progress. Unframed downloads remain available to older clients.
+
 ### POST /api/save
 Body: `vault_id`, `conn_id`, `host`, `port`, `username`, `iv`, `ct`
 (AES-GCM blob, browser-held key), optional `ssh_options` (allow-listed;
