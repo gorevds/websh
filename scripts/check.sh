@@ -54,23 +54,28 @@ if env -u TERM -u TMUX -u TMUX_PANE python3 -m unittest discover -s tests/backen
 else bad "$(tail -1 "$LOG/be")"; show_backend_failures "$LOG/be"; fi
 
 [ -d tests/frontend/node_modules ] || (cd tests/frontend && npm install --no-audit --no-fund >/dev/null 2>&1)
+run_frontend() {
+  local script=$1 log=$2 status=0 summary
+  (cd tests/frontend && node "$script") >"$log" 2>&1 || status=$?
+  summary=$(grep 'passed:' "$log" | tail -1)
+  # A late unhandled error can terminate Node after its green summary.
+  if [ "$status" -eq 0 ] && echo "$summary" | grep -q 'failed: 0$'; then
+    ok "$summary"
+  else
+    bad "exit $status: ${summary:-no summary}"
+    show_frontend_failures "$log"
+  fi
+}
 for i in $(seq 1 $FRONT_RUNS); do
   step "frontend (run $i/$FRONT_RUNS)"
-  (cd tests/frontend && node test_connect.js >"$LOG/fe$i" 2>&1)
-  line=$(grep 'passed:' "$LOG/fe$i" | tail -1)
-  # No summary line = the run died; that is a failure, not "no result".
-  if echo "$line" | grep -q 'failed: 0$'; then ok "$(echo $line)"
-  else bad "${line:-no summary - the run crashed}"; show_frontend_failures "$LOG/fe$i"; fi
+  run_frontend test_connect.js "$LOG/fe$i"
 done
 
 # Other frontend suites (one file each, same summary format).
 for f in tests/frontend/test_*.js; do
   n=$(basename "$f" .js); [ "$n" = test_connect ] && continue
   step "frontend ${n#test_}"
-  (cd tests/frontend && node "$n.js" >"$LOG/$n" 2>&1)
-  line=$(grep 'passed:' "$LOG/$n" | tail -1)
-  if echo "$line" | grep -q 'failed: 0$'; then ok "$(echo $line)"
-  else bad "${line:-no summary - the run crashed}"; show_frontend_failures "$LOG/$n"; fi
+  run_frontend "$n.js" "$LOG/$n"
 done
 
 if [ "$MODE" != --quick ]; then
