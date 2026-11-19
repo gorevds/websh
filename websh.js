@@ -206,6 +206,76 @@ function sealedMismatchAnswer(trust) {
   if (r) r(!!trust);
 }
 
+let sshHostDialogQueue = Promise.resolve(), sshHostResolve = null, sshHostTrap = null;
+function answerSshHostKey(trust) {
+  if (!sshHostResolve) return;
+  sshHostTrap.close();
+  let done = sshHostResolve;
+  sshHostResolve = null;
+  done(trust);
+}
+function askSshHostKey(host, port, previous, current, active) {
+  // Several restored panes may be waiting. Consent belongs exclusively
+  // to the host and the fingerprints actually displayed in this dialog.
+  let answer = sshHostDialogQueue.then(() => {
+    if (!active()) return false;
+    if (!sshHostTrap) sshHostTrap = makeModalTrap('sshHostKeyOv', () => answerSshHostKey(false));
+    $('sshHostTitle').textContent = previous ? 'SSH host key has changed' : 'Confirm SSH host key';
+    $('sshHostAddress').textContent = host + ' (port ' + port + ')';
+    $('sshHostPrevious').textContent = previous ? 'Previously trusted: ' + previous : '';
+    $('sshHostCurrent').textContent = 'Presented key: ' + current;
+    return new Promise(resolve => {
+      sshHostResolve = resolve;
+      sshHostTrap.open(() => $('sshHostCancel'));
+    });
+  });
+  sshHostDialogQueue = answer.catch(() => false);
+  return answer;
+}
+
+async function connectWithHostKey(body, host, port, saved, active) {
+  host = String(host || '').trim().toLowerCase();
+  port = Number(port) || 22;
+  let slot = storageKey('ssh-host-key:' + JSON.stringify([host, port]));
+  let raw;
+  try { raw = localStorage.getItem(slot); }
+  catch (e) { return {error: 'Cannot read this browser’s trusted SSH host keys.'}; }
+  if (!saved && !raw) return api('connect', {body: body});
+  if (!serverConfig || !serverConfig.host_key_pin) {
+    if (raw) return {error: 'This server cannot verify the saved SSH host key.'};
+    return api('connect', {body: body});     // older backend
+  }
+  let previous = raw && JSON.parse(raw);
+  if (raw && !(previous && previous.key && previous.fingerprint)) {
+    return {error: 'The saved SSH host key is unreadable.'};
+  }
+  let send = pin => api('connect', {body: Object.assign({}, body, {host_key_pin: pin})});
+  let reply = await send(previous ? previous.key : '');
+  if (reply && reply.code === 'host_key_confirmation') {
+    if (!active() || String(reply.host).toLowerCase() !== host || Number(reply.port) !== port) {
+      return {error: 'SSH host key confirmation does not match this connection.'};
+    }
+    let bits = String(reply.key).split(' ');
+    if (bits.length !== 2 || !bits[1]) return {error: 'Invalid SSH host key.'};
+    let hash = await crypto.subtle.digest('SHA-256', _b64dec(bits[1]));
+    let fingerprint = 'SHA256:' + _b64enc(new Uint8Array(hash)).replace(/=+$/, '');
+    if (fingerprint !== reply.fingerprint) return {error: 'SSH host fingerprint does not match its public key.'};
+    if (!await askSshHostKey(host, port, previous && previous.fingerprint, fingerprint, active) || !active()) {
+      return {error: 'SSH host key confirmation cancelled.'};
+    }
+    let next = JSON.stringify({key: reply.key, fingerprint: fingerprint});
+    let latest = localStorage.getItem(slot);
+    if (latest !== raw && latest !== next) return {error: 'Another tab changed the saved SSH host key. Reconnect to verify it.'};
+    localStorage.setItem(slot, next);
+    reply = await send(reply.key);
+  }
+  if (reply && reply.session_id && !['browser', 'operator'].includes(reply.host_key_policy)) {
+    api('disconnect', {body: {session_id: reply.session_id}}).catch(() => {});
+    return {error: 'SSH host key verification was not confirmed.'};
+  }
+  return reply;
+}
+
 // Handshake: ephemeral ECDH, the reply's signature checked with the
 // identity key it carries, that key checked against the pin - all
 // before the channel is used for anything.
@@ -5792,7 +5862,8 @@ async function connectPane(p, opts) {
                 ' key len=' + ((body.key || '').length));
   }
 
-  api('connect', {body: body})
+  connectWithHostKey(body, p.host, p.port, p.conn_id || p.pendingSave,
+                     () => panes[p.id] === p && p.connecting)
     .then(r => {
       // The pane may have been destroyed while /api/connect was in flight
       // (tab closed, vault sign-out teardown, rapid reconnect churn). Every
@@ -6052,7 +6123,8 @@ function realConnect(opts, run) {
   };
   opts.slotId = rec.slot_id;
   let body = buildConnectBody(rec, 80, 24);
-  return api('connect', {body: body}).then(r => {
+  return connectWithHostKey(body, rec.host, rec.port, opts.conn_id || opts.saveEntry,
+                            () => !run.cancelled).then(r => {
     if (run.cancelled) {
       if (r && r.session_id) api('disconnect', {body: {session_id: r.session_id}}).catch(() => {});
       return null;

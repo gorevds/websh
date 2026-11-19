@@ -62,6 +62,17 @@ non-persistent sessions. Errors: `429` rate limit / session caps,
 `403` deny-list or user-list rejection, `404` unknown named
 connection / saved entry, `400` validation, `500` spawn failure.
 
+Servers advertising `host_key_pin: true` in config accept an optional
+`host_key_pin` string. Send an empty string for first use, or the confirmed
+OpenSSH public host key (algorithm, space, base64). If confirmation is
+required the server closes that SSH attempt and returns HTTP 409 with
+`code: "host_key_confirmation"`, `host`, `port`, `key` and the OpenSSH
+`fingerprint`. After explicit confirmation, start a new connection with
+the accepted key. A negotiated successful response includes
+`host_key_policy: "browser"` for a pinned handshake or `"operator"` for
+an operator-managed policy. Omitting the request field retains legacy
+connect behaviour.
+
 ### POST /api/input
 Body: `session_id`, `data` (UTF-8 keystrokes). Reply:
 `{"ok": bool, "alive": bool, "cursor": int}`. `cursor` is the offset of

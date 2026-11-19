@@ -16,7 +16,25 @@ run websh on a machine you don't share.
 
 ## SSH host keys
 
-The backend connects with `StrictHostKeyChecking=no` by default to avoid
+When saving a connection, the browser asks for confirmation of its
+OpenSSH SHA256 host fingerprint. Compare it with an independently
+obtained fingerprint from the server administrator. The browser remembers
+the public key per host and port within this deployment. A changed key
+opens a new confirmation dialog with both fingerprints. Cancelling ends
+the attempt before SSH authenticates to that host. Subsequent connections
+from this browser to a remembered destination apply the same check.
+
+Host pinning uses OpenSSH 8.5 or later on the websh server. OpenSSH checks
+the actual handshake before offering SSH credentials. Configured host
+aliases and bastions retain their routes. A matching operator known-hosts
+entry, host CA or other configured trust provider governs new saved
+connections at that destination. A previously confirmed browser pin is
+checked alongside native known-hosts policy. If an operator introduces an
+external `KnownHostsCommand`, a connection with an existing browser pin
+is refused so the administrator can reconcile the two policies.
+
+For a manual connection to a new host, or a cached older client, the backend
+connects with `StrictHostKeyChecking=no` by default to avoid
 interactive prompts. **This makes the first connection to any host vulnerable
 to man-in-the-middle attacks** — the server identity is not verified.
 
