@@ -8470,6 +8470,33 @@ test('file browser: bulk delete asks once, then deletes one by one', async () =>
   cleanup(env);
 });
 
+test('file browser: bulk delete stops honestly on an unknown outcome', async () => {
+  const env = await mkEnv(FB_PLAN(FB_ENTRIES, '/home/alice'));
+  const {win} = env;
+  try {
+    const p = await _onePane(win);
+    win.showFileBrowser(p.id);
+    for (let i = 0; i < 100 && !$(win, 'fbList').querySelector('[data-name="zeta.txt"]'); i++) await sleep(10);
+    const toasts = [], calls = [];
+    win.showToast = (text, kind) => toasts.push({text, kind});
+    const fetch = win.fetch;
+    win.fetch = (url, init) => {
+      if (new URL(url, 'http://x').searchParams.get('action') === 'rm') {
+        calls.push(JSON.parse(init.body).path);
+        return Promise.reject(new Error('connection closed'));
+      }
+      return fetch(url, init);
+    };
+    pick(win, 'zeta.txt'); pick(win, 'alpha.txt');
+    win.fbAskBulkDelete();
+    $(win, 'fbSelActs').querySelector('.armed').click();
+    for (let i = 0; i < 100 && !toasts.length; i++) await sleep(10);
+    ok(calls.length === 1 && toasts.length === 1, 'one request and one summary');
+    ok(/0/.test(toasts[0].text) && !/-1/.test(toasts[0].text), 'zero confirmed deletions');
+    ok(/unknown|unconfirm|uncertain|could not confirm/i.test(toasts[0].text), 'marks the uncertain result');
+  } finally { cleanup(env); }
+});
+
 test('file browser: bulk delete stops when the server says rate-limited', async () => {
   let n = 0;
   const plan = FB_PLAN(FB_ENTRIES, '/home/alice').map(e => e.action === 'rm'
@@ -8487,6 +8514,7 @@ test('file browser: bulk delete stops when the server says rate-limited', async 
   Array.from($(win, 'fbSelActs').querySelectorAll('button'))
     .find(b => /^Delete 3$/.test(b.textContent)).click();
   await sleep(80);
+  ok(toasts.length === 1, 'single final notification');
   ok(n === 2, 'stopped hammering after the refusal; got ' + n + ' calls');
   const warn = toasts.find(t => t[0] === 'warn');
   ok(warn && /deleted 1 of 3/.test(warn[1]),

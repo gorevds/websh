@@ -9585,51 +9585,42 @@ function fbAskBulkDelete() {
   bar.classList.remove('h');
 }
 
-function fbBulkDelete(items) {
+async function fbBulkDelete(items) {
   let p = fbSessionForAction();
   if (!p) return;
   let sid = p.sid;
   $('fbSelActs').innerHTML = '';
-  let done = 0, failed = [];
-  let step = () => {
-    if (done >= items.length) return Promise.resolve();
-    let it = items[done];
-    $('fbSelN').textContent = 'Deleting ' + (done + 1) + '/' + items.length +
-                              ' — ' + it.name;
-    return api('rm', {body: {session_id: sid, path: it.path}})
-      .then(r => {
-        if (r && r.error) {
-          // The side-channel rate limit is the one failure that makes
-          // continuing pointless: stop and say so.
-          if (r.code === 'rate_limited' || /rate.?limit/i.test(r.error)) {
-            throw new Error('rate_limited');
-          }
-          failed.push(it.name + ': ' + r.error);
-        }
-        done++;
-        return step();
-      });
-  };
-  step()
-    .catch(e => {
-      if (e && e.message === 'rate_limited') {
-        showToast('Too many requests — deleted ' + done + ' of ' + items.length +
-                  ', try the rest in a moment.', 'warn');
-      } else {
-        failed.push(e && e.message ? e.message : 'error');
+  let deleted = 0, failed = [], stopReason = '';
+  for (let i = 0; i < items.length; i++) {
+    let it = items[i];
+    $('fbSelN').textContent = 'Deleting ' + (i + 1) + '/' + items.length + ' — ' + it.name;
+    try {
+      let r = await api('rm', {body: {session_id: sid, path: it.path}});
+      if (r && (r.code === 'rate_limited' || r._status === 429 || /rate.?limit/i.test(r.error || ''))) {
+        stopReason = 'Too many requests — deleted ' + deleted + ' of ' + items.length +
+          '. Try the remaining items in a moment.';
+        break;
       }
-    })
-    .then(() => {
-      let ok = done - failed.length;
-      if (failed.length) {
-        showToast('Deleted ' + ok + ' of ' + items.length + ' — ' + failed[0] +
-                  (failed.length > 1 ? ' (+' + (failed.length - 1) + ' more)' : ''), 'err');
-      } else if (ok) {
-        showToast('Deleted ' + ok + (ok === 1 ? ' item' : ' items'), 'ok');
-      }
-      fbClearSel();
-      reloadFbDir();
-    });
+      if (!r || (r._status >= 500) || (!r.ok && !r.error))
+        throw new Error('unconfirmed');
+      if (r.error) failed.push(it.name + ': ' + r.error);
+      else deleted++;
+    } catch (e) {
+      stopReason = 'Deletion outcome unknown for ' + it.name + '. Check the folder.';
+      break;
+    }
+  }
+  if (failed.length || stopReason) {
+    let details = failed.length ? failed[0] +
+      (failed.length > 1 ? ' (+' + (failed.length - 1) + ' more)' : '') : '';
+    let summary = stopReason.startsWith('Too many requests') ? stopReason :
+      'Deleted ' + deleted + ' of ' + items.length + '. ' + stopReason;
+    showToast([summary.trim(), details].filter(Boolean).join(' '), failed.length ? 'err' : 'warn');
+  } else {
+    showToast('Deleted ' + deleted + (deleted === 1 ? ' item' : ' items'), 'ok');
+  }
+  fbClearSel();
+  reloadFbDir();
 }
 
 // ── Bulk download ───────────────────────────────────────────────────
