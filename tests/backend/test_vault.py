@@ -215,6 +215,14 @@ class TestVaultWrite(unittest.TestCase):
                      if n.endswith(".tmp")]
         self.assertEqual(leftovers, [])
 
+    def test_short_write_still_publishes_a_complete_store(self):
+        payload = {"version": 1, "vaults": {"new": {"card": {"ct": "sample"}}}}
+        write = os.write
+        with unittest.mock.patch.object(os, "write", side_effect=lambda fd, b: write(fd, b[:5])):
+            server._save_creds_atomic(payload)
+        with open(self.path) as f:
+            self.assertEqual(json.load(f), payload)
+
     def test_concurrent_writes_serialize_via_lock(self):
         # Two threads racing _save_creds_atomic should both succeed and
         # the final file should be one of the two payloads, fully formed.

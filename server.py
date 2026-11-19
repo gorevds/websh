@@ -1817,7 +1817,12 @@ def _save_creds_atomic(data):
         ok = False
         try:
             try:
-                os.write(fd, json.dumps(data, separators=(",", ":")).encode())
+                remaining = memoryview(json.dumps(data, separators=(",", ":")).encode())
+                while remaining:
+                    written = os.write(fd, remaining)
+                    if not written:
+                        raise OSError("credential store write made no progress")
+                    remaining = remaining[written:]
                 os.fsync(fd)
             finally:
                 os.close(fd)
