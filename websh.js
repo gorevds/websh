@@ -6494,36 +6494,44 @@ let _vaultIdCache = null;
 let _vaultKeyCache = null;  // CryptoKey
 let _vaultFirstSave = false;  // set when ensureVaultId generates a new id
 
+// Generate the candidate before opening a transaction: IndexedDB can
+// auto-commit while Web Crypto yields. The read and conditional writes
+// then run under one cross-tab readwrite transaction on the existing keys.
+async function ensureVaultPair() {
+  if (_vaultIdCache && _vaultKeyCache) return {id: _vaultIdCache, key: _vaultKeyCache};
+  let candidate = await crypto.subtle.generateKey(
+    {name: 'AES-GCM', length: 256}, true, ['encrypt', 'decrypt']);
+  let db = await _idbOpen();
+  let pair = await new Promise((resolve, reject) => {
+    let tx = db.transaction(IDB_STORE, 'readwrite');
+    let store = tx.objectStore(IDB_STORE);
+    let idSlot = _idbScopedKey(IDB_VAULT_ID_KEY), keySlot = _idbScopedKey(IDB_K_KEY);
+    let idRead = store.get(idSlot), keyRead = store.get(keySlot);
+    let id, key, created;
+    keyRead.onsuccess = () => {
+      // Requests complete in submission order within a transaction.
+      created = !idRead.result;
+      id = idRead.result || _generateBase32Id();
+      key = keyRead.result || candidate;
+      if (created) store.put(id, idSlot);
+      if (!keyRead.result) store.put(key, keySlot);
+    };
+    tx.oncomplete = () => resolve({id, key, created});
+    tx.onabort = () => reject(tx.error || new Error('Vault transaction aborted'));
+  }).finally(() => db.close());
+  if (pair.created) _vaultFirstSave = true;
+  _vaultIdCache = pair.id;
+  _vaultKeyCache = pair.key;
+  _idbHasKeyCache = true;
+  return pair;
+}
+
 async function ensureVaultId() {
-  if (_vaultIdCache) return _vaultIdCache;
-  let id = await _idbGet(IDB_VAULT_ID_KEY);
-  if (!id) {
-    id = _generateBase32Id();
-    await _idbPut(IDB_VAULT_ID_KEY, id);
-    _vaultFirstSave = true;
-  }
-  _vaultIdCache = id;
-  return id;
+  return (await ensureVaultPair()).id;
 }
 
 async function ensureVaultKey() {
-  if (_vaultKeyCache) return _vaultKeyCache;
-  let key = await _idbGet(IDB_K_KEY);
-  if (!key) {
-    // extractable=true: required so exportRawVaultKey can return the
-    // raw bytes for the saved-variant /api/connect handshake. The IDB
-    // layer is not the confidentiality boundary — see the block
-    // comment above (search "extractable is required") and
-    // docs/encryption.md "Threat model" for the full rationale.
-    key = await crypto.subtle.generateKey(
-      {name: 'AES-GCM', length: 256},
-      true,
-      ['encrypt', 'decrypt']);
-    await _idbPut(IDB_K_KEY, key);
-  }
-  _vaultKeyCache = key;
-  _idbHasKeyCache = true;  // K is present, sync-readable for renderSaved
-  return key;
+  return (await ensureVaultPair()).key;
 }
 
 // Non-minting variants of ensureVaultId / ensureVaultKey. Return the
@@ -6614,8 +6622,7 @@ function vaultAad(vault_id, conn_id, dest) {
 }
 
 async function encryptCredentials(plaintext, conn_id, dest) {
-  let vault_id = await ensureVaultId();
-  let key = await ensureVaultKey();
+  let {id: vault_id, key} = await ensureVaultPair();
   // GCM IV reuse under the same key is catastrophic; draw a fresh
   // 12-byte IV on every encrypt. See docs/encryption.md.
   let iv = crypto.getRandomValues(new Uint8Array(12));

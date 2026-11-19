@@ -2258,6 +2258,25 @@ test('multi-tab: storage event on websh_connections re-renders saved list', asyn
   cleanup(env);
 });
 
+test('vault: two tabs first saving together can decrypt both credentials after reload', async () => {
+  const plan = () => [{action: 'config', response: {vault_enabled: true, connections: []}}];
+  const [a, b, fresh] = await Promise.all([mkEnv(plan()), mkEnv(plan()), mkEnv(plan())]);
+  try {
+    const shared = new IDBFactory();
+    for (const env of [a, b, fresh]) env.win.indexedDB = shared;
+    const dest = {host: 'test', port: 22, username: 'test'};
+    const tabs = [a, b], ids = ['A'.repeat(26), 'B'.repeat(26)];
+    const blobs = await Promise.all(tabs.map((env, i) =>
+      env.win.encryptCredentials({password: 'sample' + i}, ids[i], dest)));
+    ok(blobs[0].vault_id === blobs[1].vault_id, 'both credentials are in the same vault');
+    for (let i = 0; i < 2; i++) {
+      const v = blobs[i];
+      const plain = await fresh.win.decryptCredentials(v.iv, v.ct, ids[i], dest);
+      ok(plain.password === 'sample' + i, 'a freshly loaded tab can open credential ' + i);
+    }
+  } finally { [a, b, fresh].forEach(cleanup); }
+});
+
 test('multi-tab: storage event with null key (clear) is ignored', async () => {
   const plan = [{action: 'config', response: {restrict_hosts: false, connections: [],
                                                 vault_enabled: true}}];

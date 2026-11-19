@@ -478,3 +478,6 @@ pages used by some shellcode chains.
 
 The base encryption design (this document) requires no root and no
 systemd changes. The hardening section is additive and root-only.
+
+The first browser save selects the vault ID and AES key in a single
+IndexedDB readwrite transaction. Concurrent tabs use the same stored pair.
