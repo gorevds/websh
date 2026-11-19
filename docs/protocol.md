@@ -364,6 +364,12 @@ ends. A missing final frame, trailing data, or a size or CRC mismatch
 fails the download. Optional `X-Websh-Size` carries the original size
 for progress. Unframed downloads remain available to older clients.
 
+For individual verified downloads, browsers with an available save picker
+write frames directly to a temporary local writer. A validated end frame
+commits the destination. An interrupted transfer aborts the writer.
+Browsers without the picker, legacy servers, and multi-file queues use
+the bounded in-memory Blob path.
+
 ### POST /api/save
 Body: `vault_id`, `conn_id`, `host`, `port`, `username`, `iv`, `ct`
 (AES-GCM blob, browser-held key), optional `ssh_options` (allow-listed;

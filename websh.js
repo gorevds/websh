@@ -8481,91 +8481,100 @@ async function* verifiedDownloadChunks(reader, expectedSize) {
 // cancellation - fbBulkDownload chains the queue on it. o.settleDelay
 // shortens how long the finished transfer stays on the pane bar so the
 // next file in a queue isn't blocked behind it.
-function startFastDownload(id, path, o) {
+async function startFastDownload(id, path, o) {
   let p = panes[id];
-  if (!p || !p.sid || p.upload || p.download) return Promise.resolve(false);
+  if (!p || !p.sid || p.upload || p.download) return false;
   let settleDelay = (o && o.settleDelay) || 2000;
   let filename = path.split('/').pop() || 'download';
   let ctrl = new AbortController();
-  p.download = {cancelled: false, filename: filename, abort: () => ctrl.abort()};
+  let download = p.download = {cancelled: false, filename, abort: () => ctrl.abort()};
   showUploadProgress(p);
   updatePaneBadge(p);
-
   let verified = !!(serverConfig && serverConfig.download_verified);
   let url = API + '?action=download&session_id=' + encodeURIComponent(p.sid) +
             '&path=' + encodeURIComponent(path) + (verified ? '&verified=1' : '');
-  return apiFetch(url, {signal: ctrl.signal})
-    .then(resp => {
-      if (!resp.ok) {
-        return resp.json().then(e => { throw new Error(e.error || 'failed'); });
+  let active = () => p.download === download && !download.cancelled;
+  let sink = null;
+  try {
+    let fileHandle = null;
+    // A picker must be opened in the original user gesture. A bulk queue
+    // runs in the background and keeps the browser's normal downloads.
+    if (verified && !(o && o.bulk) && typeof window.showSaveFilePicker === 'function' &&
+        (!navigator.userActivation || navigator.userActivation.isActive)) {
+      let suggestedName = filename.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+      try {
+        fileHandle = await window.showSaveFilePicker({suggestedName});
+      } catch (e) {
+        if (e.name === 'AbortError') {
+          if (active()) cancelDownload(id);
+          return false;
+        }
+        // Embedded browsers may expose the method but forbid the picker.
+        if (e.name !== 'SecurityError') throw e;
       }
-      if (verified && !/^application\/vnd\.websh\.download\s*;\s*version=1$/i.test(
-          resp.headers.get('Content-Type') || '')) throw new Error('Verified download format unavailable');
-      let sizeHeader = resp.headers.get(verified ? 'X-Websh-Size' : 'Content-Length');
-      let total = sizeHeader === null ? null : Number(sizeHeader);
-      if (total > MAX_DOWNLOAD_BYTES) {
-        throw new Error('file too large (' + (total / 1048576).toFixed(0) + ' MB)');
+    }
+    if (!active()) return false;
+    let resp = await apiFetch(url, {signal: ctrl.signal});
+    if (!resp.ok) {
+      let error = await resp.json();
+      throw new Error(error.error || 'Download failed');
+    }
+    if (verified && !/^application\/vnd\.websh\.download\s*;\s*version=1$/i.test(
+        resp.headers.get('Content-Type') || '')) throw new Error('Verified download format unavailable');
+    let sizeHeader = resp.headers.get(verified ? 'X-Websh-Size' : 'Content-Length');
+    let total = sizeHeader === null ? null : Number(sizeHeader);
+    if (total > MAX_DOWNLOAD_BYTES) {
+      throw new Error('file too large (' + (total / 1048576).toFixed(0) + ' MB)');
+    }
+    if (fileHandle && active()) sink = await fileHandle.createWritable();
+    let chunks = [], received = 0;
+    let reader = resp.body.getReader();
+    let frames = verified ? verifiedDownloadChunks(reader, total) : null;
+    let progBar = p.el && p.el.querySelector('[data-upload-progress] .upload-progress-bar');
+    let progText = p.el && p.el.querySelector('[data-upload-progress] .upload-progress-text');
+    while (active()) {
+      let {done, value} = frames ? await frames.next() : await reader.read();
+      if (done) break;
+      if (!active()) break;
+      received += value.length;
+      if (received > MAX_DOWNLOAD_BYTES) {
+        throw new Error('download exceeded ' + (MAX_DOWNLOAD_BYTES / 1073741824).toFixed(0) + ' GB cap');
       }
-      let chunks = [], received = 0;
-      let reader = resp.body.getReader();
-      let frames = verified ? verifiedDownloadChunks(reader, total) : null;
-      // Cache the progress nodes once. pump() runs per stream chunk, so
-      // re-querying three selectors every chunk is needless DOM work on a
-      // large download; the nodes are stable for the pane's lifetime.
-      let progBar = p.el && p.el.querySelector(
-        '[data-upload-progress] .upload-progress-bar');
-      let progText = p.el && p.el.querySelector(
-        '[data-upload-progress] .upload-progress-text');
-      function pump() {
-        return (frames ? frames.next() : reader.read()).then(({done, value}) => {
-          if (done) {
-            if (total !== null && received !== total) throw new Error('Download size mismatch');
-            return;
-          }
-          if (!p.download || p.download.cancelled) { reader.cancel(); return; }
-          chunks.push(value);
-          received += value.length;
-          if (received > MAX_DOWNLOAD_BYTES) {
-            // Server didn't advertise Content-Length but the stream is
-            // overrunning the cap. Abort before the tab OOMs.
-            reader.cancel();
-            throw new Error('download exceeded ' +
-              (MAX_DOWNLOAD_BYTES / 1073741824).toFixed(0) + ' GB cap');
-          }
-          if (progBar) {
-            let pct = total > 0 ? Math.round(received / total * 100) : 30;
-            progBar.style.width = pct + '%';
-            let sz = received < 1048576
-              ? Math.round(received / 1024) + ' KB'
-              : (received / 1048576).toFixed(1) + ' MB';
-            if (progText) progText.textContent = filename + ' (' + sz + ')';
-          }
-          return pump();
-        });
+      if (sink) await sink.write(value);
+      else chunks.push(value);
+      if (progBar) {
+        progBar.style.width = (total > 0 ? Math.round(received / total * 100) : 30) + '%';
+        let sz = received < 1048576 ? Math.round(received / 1024) + ' KB' :
+          (received / 1048576).toFixed(1) + ' MB';
+        if (progText) progText.textContent = filename + ' (' + sz + ')';
       }
-      return pump().then(() => {
-        // Cancellation: pump returns undefined on cancel, which resolves
-        // the promise. Without this guard we'd still build a partial
-        // Blob and trigger a save dialog with success UI. The .catch
-        // branch below has the same guard.
-        if (!p.download || p.download.cancelled) return false;
-        let blob = new Blob(chunks, {type: 'application/octet-stream'});
-        let a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = filename;
-        document.body.appendChild(a); a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(a.href);
-        return finishDownload(p, true, null, settleDelay).then(() => true);
-      });
-    })
-    .catch(e => {
-      ctrl.abort();
-      if (p.download && !p.download.cancelled)
-        return finishDownload(p, false, e.message || 'download failed', settleDelay)
-          .then(() => false);
-      return false;
-    });
+    }
+    if (!active()) return false;
+    if (total !== null && received !== total) throw new Error('Download size mismatch');
+    if (sink) {
+      download.committing = true;
+      await sink.close();
+      sink = null;
+    } else {
+      let blob = new Blob(chunks, {type: 'application/octet-stream'});
+      let a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a); a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(a.href);
+    }
+    await finishDownload(p, true, null, settleDelay);
+    return true;
+  } catch (e) {
+    ctrl.abort();
+    if (active()) await finishDownload(p, false, e.message || 'Download failed', settleDelay);
+    return false;
+  } finally {
+    if (sink) {
+      try { await sink.abort(); } catch (e) {}
+    }
+  }
 }
 
 // Resolves when the pane can take another transfer (see settleTransfer).
@@ -8588,6 +8597,7 @@ function cancelDownload(id) {
   let p = panes[id];
   if (!p || !p.download) return;
   if (p.download.cancelled) { dismissTransfer(p, 'download'); return; }
+  if (p.download.committing) return;
   p.download.cancelled = true;
   if (p.download.abort) p.download.abort();
   settleTransfer(p, 'download', 2000, (bar, text) => {
@@ -9648,7 +9658,7 @@ function fbBulkDownload() {
     // startFastDownload resolves once the pane's slot is free again; a
     // short settle keeps the queue moving instead of showing each
     // "Download complete" for two seconds.
-    return startFastDownload(id, it.path, {settleDelay: 250})
+    return startFastDownload(id, it.path, {settleDelay: 250, bulk: true})
       .then(ok => {
         if (!ok) { stopped = it.name; return; }
         done++;
