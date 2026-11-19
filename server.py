@@ -4036,7 +4036,9 @@ class SSHSession(object):
                 'case "$P" in '
                   '/*) D="$P";; '
                   '"~") D="$HOME";; '
-                  '"~/"*) D="$HOME/${P#~/}";; '
+                  # Strip the prefix through the first slash. Bash would
+                  # expand an unquoted tilde inside a parameter pattern.
+                  '"~/"*) D="$HOME/${P#*/}";; '
                   '*) D="$HOME/$P";; '
                 'esac; '
             )
@@ -4308,7 +4310,7 @@ class SSHSession(object):
             'case "$P" in '
               '/*) F="$P";; '
               '"~") F="$HOME";; '
-              '"~/"*) F="$HOME/${P#~/}";; '
+              '"~/"*) F="$HOME/${P#*/}";; '
               '*) F="$HOME/$P";; '
             'esac; '
             'if [ -f "$F" ]; then '
