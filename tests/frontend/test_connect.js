@@ -8522,6 +8522,25 @@ test('file browser: bulk download runs one at a time and skips folders', async (
 });
 
 // ── Review fixes: bulk download really queues, editors keep the checkbox ──
+test('bulk download: changing session stops the original selection', async () => {
+  const env = await mkEnv(FB_PLAN(FB_ENTRIES, '/home/alice'));
+  const {win} = env;
+  try {
+    const p = await _onePane(win);
+    win.showFileBrowser(p.id);
+    for (let i = 0; i < 100 && !$(win, 'fbList').querySelector('[data-name="zeta.txt"]'); i++) await sleep(10);
+    const toasts = [], sessions = [];
+    win.showToast = message => toasts.push(message);
+    win.startFastDownload = async () => { sessions.push(p.sid); p.sid = 'different-session'; return true; };
+    pick(win, 'zeta.txt'); pick(win, 'alpha.txt');
+    win.fbBulkDownload();
+    for (let i = 0; i < 100 && !toasts.length; i++) await sleep(10);
+    ok(sessions.length === 1, 'only the first file was requested');
+    ok(sessions.indexOf('different-session') === -1, 'no file requested from the replacement session');
+    ok(toasts.some(text => /1/.test(text)), 'reports one completed download');
+  } finally { cleanup(env); }
+});
+
 test('bulk download: the second file starts once the first has settled', async () => {
   // startFastDownload resolved as soon as the bytes were saved, but the
   // pane's slot (p.download) is only released by settleTransfer's timer;

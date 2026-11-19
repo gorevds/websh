@@ -9644,10 +9644,14 @@ function fbBulkDownload() {
   if (why && /already running/.test(why)) { showToast(why, 'warn'); return; }
   let skipped = fbSelected().length - items.length;
   if (skipped) showToast('Folders can’t be downloaded — skipping ' + skipped + '.', 'warn');
-  let id = p.id, done = 0, stopped = null;
+  let id = p.id, sid = p.sid, done = 0, stopped = null;
   let step = () => {
     if (done >= items.length || stopped) return Promise.resolve();
     let it = items[done];
+    if (!panes[id] || panes[id].sid !== sid) {
+      stopped = it.name + ' (session changed)';
+      return Promise.resolve();
+    }
     $('fbSelN').textContent = 'Downloading ' + (done + 1) + '/' + items.length +
                               ' — ' + it.name;
     // startFastDownload resolves once the pane's slot is free again; a
