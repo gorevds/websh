@@ -41,6 +41,18 @@ jobs:
         working-directory: tests/frontend
         run: for f in test_*.js; do node "$f" || exit 1; done
 
+  release-faults:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify real terminal, file and vault operations in Chromium
+        run: bash tests/e2e/isolated/run.sh HEAD releasefaults hostkeytrust
+      - name: Verify the same operations over sealed transport
+        env:
+          E2E_SEALED: '1'
+        run: bash tests/e2e/isolated/run.sh HEAD releasefaults hostkeytrust
+
   php-lint:
     # The PHP proxy shipped untested — not even syntax-checked. The
     # behavioral smoke boots api.php under `php -S` against an echo
