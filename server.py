@@ -351,9 +351,11 @@ TRANSFER_IDLE_TIMEOUT = _int_env("TRANSFER_IDLE_TIMEOUT", "60")
 def _wait_fd(fd, timeout, write=False):
     """Block until `fd` is readable (or writable), at most `timeout`
     seconds. Returns False on timeout."""
-    r, w, _ = select.select([] if write else [fd], [fd] if write else [],
-                            [], max(0.0, timeout))
-    return bool(r or w)
+    # poll accepts high-numbered descriptors and reports EOF/hangup as
+    # ready, so the following read/write sees the same result as select.
+    poller = select.poll()
+    poller.register(fd, select.POLLOUT if write else select.POLLIN)
+    return bool(poller.poll(max(0.0, timeout) * 1000))
 # Cap on the in-memory request body for control/JSON endpoints (connect,
 # input, resize, save, tmux_options, upload_finalize/cancel, ...). Stops a
 # bogus/huge Content-Length from making the single-process server buffer
@@ -2788,11 +2790,11 @@ class SSHSession(object):
                 # alive-flag-only exits (e.g. write() hitting OSError).
                 # Output latency is unaffected.
                 try:
-                    r, _, _ = select.select([self.master_fd], [], [], 0.25)
+                    ready = _wait_fd(self.master_fd, 0.25)
                 except (ValueError, OSError):
                     break
 
-                if r:
+                if ready:
                     # Linux PTYs surface EOF as OSError(EIO) rather than an
                     # empty read — this is the canonical pexpect/ptyprocess
                     # pattern, NOT a paranoid catch. Don't tighten further.
@@ -2907,9 +2909,7 @@ class SSHSession(object):
             # or ValueError; anything else is a real bug we shouldn't hide.
             try:
                 for _ in range(PTY_DRAIN_ROUNDS):
-                    r, _, _ = select.select(
-                        [self.master_fd], [], [], PTY_DRAIN_INTERVAL)
-                    if r:
+                    if _wait_fd(self.master_fd, PTY_DRAIN_INTERVAL):
                         leftover = os.read(self.master_fd, PTY_READ_SIZE)
                         if leftover:
                             self._record("o", leftover)
@@ -3287,11 +3287,9 @@ class SSHSession(object):
         line is on screen: a real prompt is followed by silence, a banner
         by more banner. Nothing is read here - the loop picks it up."""
         try:
-            r, _, _ = select.select([self.master_fd], [], [],
-                                    PASSWORD_PROMPT_QUIET_SECONDS)
+            return _wait_fd(self.master_fd, PASSWORD_PROMPT_QUIET_SECONDS)
         except (ValueError, OSError):
             return True
-        return bool(r)
 
     def _disarm_password(self, why):
         """Forget the stored password without ever typing it. See
