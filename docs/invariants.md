@@ -20,6 +20,10 @@ e2e `typing`, which holds the first real input POST while additional
 chunks are typed, then checks that none overtook it and the shell
 received the command exactly once in order.
 
+A successful input acknowledgement covers every UTF-8 byte. If a PTY
+accepts only a prefix before the write deadline, report its byte count
+and discard the queued continuation for the same session.
+
 **I2. A failed input is resent only when the reply proves it never
 reached the PTY.** An explicit websh `busy`, `restarting` or
 `rate_limited` refusal is before the write and permits a retry. A

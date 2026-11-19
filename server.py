@@ -2210,6 +2210,11 @@ def _sh_b64(var, b64):
             '{v}=${{{v}%x}}'.format(v=var, b=b64))
 
 
+class InputIncomplete(Exception):
+    def __init__(self, written):
+        self.written = written
+
+
 class SSHSession(object):
     """Manages a single SSH connection via PTY subprocess."""
 
@@ -2234,6 +2239,7 @@ class SSHSession(object):
     # PTY output was written (0.0: none waiting).
     _lat = None
     _lat_wait = 0.0
+    _input_lock = None
 
     def __init__(self, session_id, host, port, username, password, cols, rows,
                  key=None, ssh_options=None, is_background=False,
@@ -2245,6 +2251,7 @@ class SSHSession(object):
         # Not used for any auth or routing decision.
         self.client_ip = client_ip
         self.master_fd = -1
+        self._input_lock = Lock()
         self.pid = None
         self.output_buf = b""
         # Replay log: the retained tail of ALL output (never drained by
@@ -2635,6 +2642,8 @@ class SSHSession(object):
                     # pattern, NOT a paranoid catch. Don't tighten further.
                     try:
                         data = os.read(self.master_fd, PTY_READ_SIZE)
+                    except BlockingIOError:
+                        continue
                     except OSError:
                         break
                     if not data:
@@ -3135,31 +3144,58 @@ class SSHSession(object):
         """Send input to SSH process."""
         if not self.alive:
             return False
-        # A real keystroke means the user is at a shell (or answering the
-        # prompt themselves): whatever ssh prints from now on is not its
-        # own login prompt, so the auto-typer must not fire on it.
-        if (getattr(self, "_password", None) and not self._password_sent
-                and data.strip(b"\r\n\t ")):
-            self._disarm_password("user input")
-        # ...and once they type, what the remote prints is the answer to
-        # THEIR command: "Permission denied" from `ls /root` is not ssh
-        # rejecting the password we typed.
-        if getattr(self, "_auth_watch_until", 0) and data.strip(b"\r\n\t "):
-            self._auth_watch_until = 0
-        if self.master_fd < 0:
-            # No PTY ever attached (or already closed) — treat as dead.
-            self.alive = False
-            return False
-        self.last_activity = time.time()
-        # Input recording (keystrokes — which include passwords typed at
-        # prompts inside the session) is hard-disabled; see WEBSH_RECORD_INPUT.
-        # The 'i' event is never written — recording is output-only.
+        # Keep accepted prefixes in this session even when close races a
+        # blocked paste. close() sets alive=False before taking this lock.
+        lock = self._input_mutex()
+        deadline = time.monotonic() + 5.0
+        if not lock.acquire(timeout=5.0):
+            raise InputIncomplete(0)
         try:
-            os.write(self.master_fd, data)
-            return True
-        except OSError:
-            self.alive = False
-            return False
+            if not self.alive or self.master_fd < 0:
+                self.alive = False
+                return False
+            if (getattr(self, "_password", None) and not self._password_sent
+                    and data.strip(b"\r\n\t ")):
+                self._disarm_password("user input")
+            if getattr(self, "_auth_watch_until", 0) and data.strip(b"\r\n\t "):
+                self._auth_watch_until = 0
+            self.last_activity = time.time()
+            fd = self.master_fd
+            written = 0
+            try:
+                # select() followed by a large blocking write can still
+                # hang after the first writable part of the paste.
+                os.set_blocking(fd, False)
+                view = memoryview(data)
+                while written < len(data):
+                    left = deadline - time.monotonic()
+                    if not self.alive or left <= 0:
+                        raise InputIncomplete(written)
+                    try:
+                        n = os.write(fd, view[written:])
+                    except BlockingIOError:
+                        with selectors.DefaultSelector() as sel:
+                            sel.register(fd, selectors.EVENT_WRITE)
+                            if not sel.select(left):
+                                raise InputIncomplete(written)
+                        continue
+                    if not n:
+                        raise InputIncomplete(written)
+                    written += n
+                return True
+            except OSError:
+                self.alive = False
+                if written:
+                    raise InputIncomplete(written)
+                return False
+        finally:
+            lock.release()
+
+    def _input_mutex(self):
+        # Some callers construct a minimal session without running SSH.
+        if self._input_lock is None:
+            return self.__dict__.setdefault("_input_lock", Lock())
+        return self._input_lock
 
     def _lat_window(self):
         w = self._lat
@@ -4102,19 +4138,20 @@ class SSHSession(object):
         # `if not session.alive: break` path. Setting an Event whose
         # listener has already exited is a harmless no-op.
         self._signal()
-        if self.master_fd >= 0:
-            fd = self.master_fd
-            # Reset the sentinel BEFORE the syscall so any concurrent
-            # method that reads master_fd under the gap (close racing
-            # with read/write) early-returns instead of touching a fd
-            # number that's about to be reused by the kernel.
-            self.master_fd = -1
-            try:
-                os.close(fd)
-            except OSError:
-                # Double-close is possible under disconnect/cleanup
-                # races; the fd is gone either way.
-                pass
+        with self._input_mutex():
+            if self.master_fd >= 0:
+                fd = self.master_fd
+                # Reset the sentinel BEFORE the syscall so any concurrent
+                # method that reads master_fd under the gap (close racing
+                # with read/write) early-returns instead of touching a fd
+                # number that's about to be reused by the kernel.
+                self.master_fd = -1
+                try:
+                    os.close(fd)
+                except OSError:
+                    # Double-close is possible under disconnect/cleanup
+                    # races; the fd is gone either way.
+                    pass
         # SIGTERM, wait briefly, SIGKILL if still alive, then reap — shared
         # with _read_loop's finally via _reap_child so only one thread ever
         # issues the kill sequence (avoids a SIGKILL landing on a recycled
@@ -5762,7 +5799,15 @@ class Handler(BaseHTTPRequestHandler):
                         before()
                     except Exception:
                         pass
-            ok = session.write(data.encode("utf-8"))
+            encoded = data.encode("utf-8")
+            try:
+                ok = session.write(encoded)
+            except InputIncomplete as exc:
+                self._json({"ok": False, "alive": session.alive,
+                            "error": "terminal input incomplete",
+                            "code": "input_incomplete", "written": exc.written,
+                            "total": len(encoded)}, 409)
+                return
             if ok and data:
                 note = getattr(session, "lat_note_input", None)
                 if note is not None:

@@ -5389,6 +5389,16 @@ function sendInputBatch(p, sid, d, attempt, parts) {
       release();
       return;
     }
+    if (!settled && r && r.code === 'input_incomplete') {
+      if (p.sid === sid) {
+        discardUnconfirmedInput(p, sid);
+        showErr('Terminal received ' + r.written + ' of ' + r.total +
+                ' input bytes. Check the terminal before entering more.');
+      }
+      latDrop(p, lat);
+      release();
+      return;
+    }
     noteServerCursor(p, r, sid);
     // Sealed and the channel could not be used: nothing was sent. Hold
     // the batch (see takeSealedHeld) instead of the quick resends below,

@@ -69,6 +69,10 @@ the end of the session's output so far: a client still behind it a
 couple of seconds later knows its output channel is not delivering and
 restarts it (see `docs/sse-transport.md`, "Silent connection death").
 
+A partial or stalled PTY write returns HTTP 409 with `code: "input_incomplete"`,
+`ok: false`, `written` (accepted UTF-8 bytes) and `total` (requested bytes).
+The client drops the queued continuation and reports the count.
+
 ### GET /api/output?session_id=
 Long-poll: waits up to ~10 s for PTY output. Reply:
 `{"data": base64, "alive": bool, "auth_failed": bool}`. An empty

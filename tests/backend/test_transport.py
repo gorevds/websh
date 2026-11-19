@@ -3378,3 +3378,33 @@ class TestDispatchClientGone(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestInputWritesEntireBatch(unittest.TestCase):
+    def test_multiple_short_pty_writes_deliver_exact_bytes(self):
+        import tty
+
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty.setraw(slave)
+        with unittest.mock.patch.object(server.SSHSession, "_spawn"), \
+             unittest.mock.patch.object(server.SSHSession, "_read_loop"):
+            session = server.SSHSession("test-write", "test", 22, "test", None, 80, 24)
+        session.master_fd = master
+        data = "вставка с пробелами, строка 2\n".encode("utf-8")
+        write = os.write
+
+        def short_write(fd, buffer):
+            return write(fd, buffer[:5])
+
+        with unittest.mock.patch.object(os, "write", side_effect=short_write):
+            self.assertTrue(session.write(data))
+        os.set_blocking(slave, False)
+        received = bytearray()
+        while len(received) < len(data):
+            try:
+                received.extend(os.read(slave, len(data)))
+            except BlockingIOError:
+                break
+        self.assertEqual(received, data)
