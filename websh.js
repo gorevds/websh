@@ -7913,7 +7913,8 @@ function finalizeUploadedFile(p, file) {
         // pane, but is the documented graceful-fallback shape) — fall
         // through to the keystroke path. Any other error is a hard
         // failure.
-        if (r && r.non_persistent && !u.destDir) return foregroundMv(p, fname, tmp);
+        if (r && r.non_persistent && !u.destDir && p.upload === u && !u.cancelled)
+          return foregroundMv(p, fname, tmp);
         return Promise.reject(r && r.error ? r.error : 'finalize failed');
       });
   }
@@ -7931,8 +7932,22 @@ function foregroundMv(p, fname, tmp) {
     u.staged.push({ name: fname, tmp: tmp });
     return Promise.resolve();
   }
-  return api('input', { body: { session_id: p.sid,
-                                data: makeUploadMvCmd(fname, tmp) } });
+  // An input ACK covers the PTY write. Only the foreground shell can
+  // tell whether the command ran, and with which destination name.
+  u.foregroundPending = true;
+  let controller = new AbortController();
+  let timer = setTimeout(() => controller.abort(), INPUT_STALL_MS);
+  return api('input', { body: { session_id: p.sid, data: makeUploadMvCmd(fname, tmp) },
+                        signal: controller.signal }).then(r => {
+    if (!r || r.ok !== true || r.error || r.alive === false ||
+        (r._status != null && !(r._status >= 200 && r._status < 300))) {
+      throw new Error((r && typeof r.error === 'string' && r.error) ||
+                      'no acknowledgement from the terminal');
+    }
+    if (!u.submitted) u.submitted = [];
+    u.submitted.push({ name: fname, tmp: tmp });
+    u.foregroundPending = false;
+  }).finally(() => clearTimeout(timer));
 }
 
 // The bytes are safe in $HOME/<tmp>; only the move failed. Say where
@@ -7943,6 +7958,10 @@ function describeFinalizeError(err, u) {
   let where = u && u.destDir ? u.destDir : 'the current directory';
   let tmp = u && u.currentTmp ? ' as ' + u.currentTmp : '';
   let reason = typeof err === 'string' ? err : (err && err.message) || '';
+  if (u && u.foregroundPending) {
+    return 'placement unconfirmed' + (reason ? ' (' + reason + ')' : '') +
+      '. Check the terminal, the destination folder and $HOME/' + u.currentTmp;
+  }
   let why;
   if (/no such file/i.test(reason)) {
     why = where + ' no longer exists';
@@ -8088,7 +8107,7 @@ function uploadUrl(p, u, offset) {
 
 function uploadFileDone(p, u, file) {
   finalizeUploadedFile(p, file).then(() => {
-    if (!u || u.cancelled) return;
+    if (p.upload !== u || u.cancelled) return;
     u.sentBytes += file.size;
     u.fileOffset = 0;
     u.fileIndex++;
@@ -8098,14 +8117,8 @@ function uploadFileDone(p, u, file) {
     updateUploadProgress(p);
     uploadNextFile(p);
   })
-  // Bytes already landed at $HOME/<tmp>; only the move into the cwd
-  // failed. Lead with the reassuring plain-language fact and drop the
-  // raw server string + the "$HOME" jargon from the banner (the detail
-  // is still logged below). Guard on u.cancelled like the .then() above,
-  // so a finalize rejection that lands during the cancel window doesn't
-  // clobber the "Cancelled" banner.
   .catch((err) => {
-    if (!u || u.cancelled) return;
+    if (p.upload !== u || u.cancelled) return;
     if (err) console.warn('websh: upload finalize failed:', err);
     finishUpload(p, false, describeFinalizeError(err, u));
   });
@@ -8437,6 +8450,7 @@ function showUploadProgress(p) {
     prog.querySelector('.upload-progress-bar').style.width = '0%';
     prog.querySelector('.upload-progress-bar').style.background = '';
     prog.querySelector('.upload-progress-text').textContent = '';
+    prog.querySelector('.upload-progress-text').title = '';
     prog.classList.remove('h');
   }
   paintFbXfer(p);
@@ -8517,6 +8531,7 @@ function finishUpload(p, success, reason) {
   closeUploadSession(u);
   let staged = u.staged || [];
   let placed = u.placed || [];
+  let submitted = u.submitted || [];
   // The browser is showing the directory the file just landed in: list
   // it again so the user sees the file instead of having to refresh.
   if (success && u.destDir && _fbId === p.id && _fbCurPath === u.destDir
@@ -8526,12 +8541,20 @@ function finishUpload(p, success, reason) {
   // Banner stays visible longer when there's something the user needs to
   // read and act on — a destination path, or a specific failure reason —
   // so it doesn't vanish before they can take it in.
-  let dismissAfter = (!success || staged.length || placed.length === 1)
+  let dismissAfter = (!success || staged.length || submitted.length || placed.length === 1)
     ? 6000 : 2000;
   settleTransfer(p, 'upload', dismissAfter, (bar, text) => {
+    text.title = submitted.concat(staged).map(f => f.name + ' (staging: $HOME/' + f.tmp + ')').join('\n');
     if (success) {
       bar.style.width = '100%'; bar.style.background = 'var(--ok)';
-      if (staged.length) {
+      if (submitted.length) {
+        bar.style.background = 'var(--wn)';
+        text.textContent = (submitted.length === 1 ? 'Placement command sent' :
+          'Placement commands sent for ' + submitted.length + ' files') +
+          '. Check the terminal for the result.' +
+          (submitted.length === 1 ? ' Staging name: $HOME/' + submitted[0].tmp + '.' : '') +
+          (staged.length ? ' Still staged in $HOME (alt-screen): ' + staged.map(f => f.tmp).join(', ') : '');
+      } else if (staged.length) {
         // Files landed in $HOME but auto-mv was skipped (alt-screen).
         // Tell the user where to look so the upload isn't a silent no-op.
         text.textContent = staged.length === 1
@@ -8547,7 +8570,8 @@ function finishUpload(p, success, reason) {
       }
     } else {
       bar.style.background = 'var(--dg)';
-      text.textContent = reason ? 'Upload failed: ' + reason : 'Upload failed';
+      text.textContent = (reason ? 'Upload failed: ' + reason : 'Upload failed') +
+        (submitted.length ? '. Previously submitted for placement: ' + submitted.length : '');
     }
   });
 }

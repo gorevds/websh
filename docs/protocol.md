@@ -272,7 +272,10 @@ final path (the `upload` event only sees the staging name in `$HOME`).
 Without `dir` the destination is the foreground tmux pane's cwd, which
 only a tmux-backed session can resolve: others get
 `{"ok": false, "non_persistent": true}` and the client falls back to a
-foreground `mv`. With `dir` no tmux is involved, so the move is
+foreground `mv`. An input acknowledgement only confirms delivery of the
+command to the PTY. The browser asks the user to check its result in
+the terminal. A missing or unsuccessful acknowledgement stops the queue
+and shows the staging name for recovery. With `dir` no tmux is involved, so the move is
 keystroke-free for every session.
 
 Reply `{"ok": true, "path": abs}`. Failures carry the remote's own
