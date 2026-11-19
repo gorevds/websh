@@ -222,6 +222,16 @@ per session. `StrictHostKeyChecking=yes` profiles need the host keys
 in `/etc/ssh/ssh_known_hosts`: the service user has no writable
 `~/.ssh` under `ProtectHome=read-only`.
 
+### Updating a Git-based systemd installation
+
+For an installation with a dedicated service-user checkout in `/opt/websh`,
+run `sudo scripts/deploy.sh` to fetch and deploy `origin/main`. The script
+checks the running unit, the API and the served frontend files. Run
+`sudo scripts/deploy.sh rollback` to restore the revision preceding the
+last version change. A repeat deployment of the same commit or an
+unsuccessful fetch preserves that rollback point. Run one deployment at
+a time per checkout.
+
 ### Multiple instances
 
 Run several isolated websh instances on one box (per team, per

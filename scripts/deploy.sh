@@ -16,22 +16,55 @@ PORT=${WEBSH_PORT:-8765}
 
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo)"; exit 2; }
 cd "$APP"
-PREV=$(git rev-parse HEAD)
+# Hold the lock through restart and verification. Lock the directory itself
+# so a second invocation cannot inspect or update the checkout mid-deploy.
+exec 9<.
+flock -n 9 || { echo "another deployment is running"; exit 1; }
+repo() { sudo -u websh git "$@"; }
+PREV=$(repo rev-parse --verify HEAD)
 echo "previous: $PREV"
 
+# Stage the old SHA before checkout. If interrupted after checkout, the
+# next invocation recovers it by matching the intended target against HEAD.
+# Both records are replaced by rename on the state directory's filesystem.
+pending="$STATE/.deploy_pending"
+previous="$STATE/.deploy_prev"
+record() {
+  local tmp
+  tmp=$(mktemp "$STATE/.deploy-record.XXXXXXXX")
+  if ! printf '%s\n' "$2" > "$tmp" || ! mv -fT -- "$tmp" "$1"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+recover_record() {
+  local intended source
+  if [ -f "$pending" ]; then
+    read -r intended source < "$pending"
+    if [ "$intended" = "$1" ]; then
+      record "$previous" "$source"
+    fi
+    rm -f -- "$pending"
+  fi
+}
+recover_record "$PREV"
 if [ "${1:-}" = rollback ]; then
-  TARGET=$(cat "$STATE/.deploy_prev" 2>/dev/null || true)
+  TARGET=$(cat "$previous" 2>/dev/null || true)
   [ -n "$TARGET" ] || { echo "nothing to roll back to"; exit 1; }
-  sudo -u websh git reset -q --hard "$TARGET"
+  [[ "$TARGET" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || { echo "invalid rollback revision"; exit 1; }
+  TARGET=$(repo rev-parse --verify "$TARGET^{commit}")
 else
-  echo "$PREV" > "$STATE/.deploy_prev"
-  sudo -u websh git fetch -q origin
-  sudo -u websh git checkout -q main 2>/dev/null || sudo -u websh git checkout -q -b main origin/main
-  sudo -u websh git reset -q --hard origin/main
-  TARGET=$(git rev-parse origin/main)
+  repo fetch -q origin
+  TARGET=$(repo rev-parse --verify 'refs/remotes/origin/main^{commit}')
+  if [ "$PREV" != "$TARGET" ]; then
+    record "$pending" "$TARGET $PREV"
+  fi
 fi
-NOW=$(git rev-parse HEAD)
-echo "now:      $NOW  $(git log --format=%s -1 | cut -c1-60)"
+repo checkout -q -f -B main "$TARGET"
+NOW=$(repo rev-parse --verify HEAD)
+[ "$NOW" = "$TARGET" ] || { echo "checkout did not reach requested revision"; exit 1; }
+recover_record "$NOW"
+echo "now:      $NOW  $(repo log --format=%s -1 | cut -c1-60)"
 [ "$NOW" = "$PREV" ] && echo "note:     same revision as before - did you push?"
 
 # Keep the installed unit in step with the repo's; the drop-in directory
