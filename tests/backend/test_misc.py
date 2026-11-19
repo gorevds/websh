@@ -386,7 +386,7 @@ class TestPhpProxyActionCoverage(unittest.TestCase):
         bad = sorted(a for a in actions if not gate.match(a))
         self.assertEqual(bad, [],
                          "frontend action(s) the PHP regex gate would 404")
-        self.assertIn("proxy_pass($URL)", php,
+        self.assertRegex(php, r"default:\s*(?://[^\n]*\n\s*)*proxy_pass\(\$URL\b",
                       "generic passthrough default missing")
         for special in ("stream", "download", "upload", "save_delete"):
             self.assertIn("case '{}':".format(special), php,
@@ -408,7 +408,7 @@ class TestPhpProxyActionCoverage(unittest.TestCase):
         bad = sorted(a for a in actions if not gate.match(a))
         self.assertEqual(bad, [],
                          "server route(s) the PHP gate would 404")
-        self.assertIn("proxy_pass($URL)", php)
+        self.assertRegex(php, r"default:\s*(?://[^\n]*\n\s*)*proxy_pass\(\$URL\b")
         for special in ("stream", "download", "upload", "save_delete"):
             self.assertIn("case '{}':".format(special), php)
 

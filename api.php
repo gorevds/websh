@@ -115,6 +115,13 @@ if ($problem !== '') {
 // Only the Host header sees this; the connection goes to the socket.
 $BACKEND = 'http://localhost';
 
+// Refuse oversized control requests before even pinging the backend. The
+// raw upload endpoint already streams its input separately.
+$body = null;
+if ($method === 'POST' && !in_array($action, array('upload', 'download', 'stream', 'save_delete'), true)) {
+    $body = read_proxy_body($action, $WEBSH_CONFIG);
+}
+
 // Auto-start: launch server.py if it's not running.
 ensure_backend($BACKEND, $WEBSH_CONFIG, $WEBSH_SOCKET);
 
@@ -130,7 +137,7 @@ switch ($action) {
     case 'stream':   proxy_stream($URL);   break;
     case 'download': proxy_download($URL); break;
     case 'upload':   proxy_upload($URL);   break;
-    case 'sealed':   proxy_sealed($URL);   break;
+    case 'sealed':   proxy_sealed($URL, $body);   break;
     case 'save_delete':
         // Browsers can't issue DELETE through form posts, so the
         // client POSTs here and we translate to a real backend DELETE.
@@ -153,7 +160,7 @@ switch ($action) {
         // query string and (for POST) the body verbatim. A new backend
         // endpoint needs NO change here — an unknown action is the
         // backend's 404 to give.
-        proxy_pass($URL);
+        proxy_pass($URL, $body);
         break;
 }
 
@@ -276,11 +283,83 @@ function ping_backend($backend) {
     return $ok;
 }
 
+// Resolve the same MAX_BODY_SIZE as server.py. The sealed envelope adds
+// space for one upload chunk, authenticated frame headers and base64.
+function proxy_body_limit($action, $config_path) {
+    $default = 8 * 1024 * 1024;
+    $value = getenv('WEBSH_MAX_BODY_SIZE');
+    if ($value === false) $value = getenv('MAX_BODY_SIZE');
+    if ($value === false) {
+        $value = null;
+        if (@is_file($config_path)) {
+            $config = json_decode((string) @file_get_contents($config_path), true);
+            if (isset($config['server']['MAX_BODY_SIZE'])) $value = $config['server']['MAX_BODY_SIZE'];
+        }
+    }
+    if (is_int($value) || is_float($value) || is_bool($value)) {
+        $limit = (int) $value;
+    } elseif (is_string($value) && preg_match('/^[+-]?[0-9]+(?:_[0-9]+)*$/D', trim($value))) {
+        $limit = intval(str_replace('_', '', trim($value)));
+    } else {
+        $limit = $default;
+    }
+    // Leave room for the extra byte used to distinguish limit from overflow.
+    $limit = min($limit, PHP_INT_MAX - 1);
+    if ($action !== 'sealed') return $limit;
+    $base = max($limit, $default);
+    if ($base > PHP_INT_MAX - 65536) return PHP_INT_MAX - 1;
+    $base += 65536;
+    $tail = intdiv(($base % 3) * 4, 3) + 1024;
+    if (intdiv($base, 3) > intdiv(PHP_INT_MAX - 1 - $tail, 4)) return PHP_INT_MAX - 1;
+    return intdiv($base, 3) * 4 + $tail;
+}
+
+function proxy_body_error($code, $message) {
+    http_response_code($code);
+    header('Content-Type: application/json');
+    echo json_encode(array('error' => $message));
+    exit;
+}
+
+function read_proxy_body($action, $config_path) {
+    $limit = proxy_body_limit($action, $config_path);
+    $declared = isset($_SERVER['CONTENT_LENGTH']) ? (string) $_SERVER['CONTENT_LENGTH'] : '';
+    if ($declared !== '' && !preg_match('/^[0-9]+$/D', $declared)) {
+        proxy_body_error(400, 'invalid Content-Length');
+    }
+    if ($limit < 0 || ($declared !== '' && intval($declared) > $limit)) {
+        proxy_body_error(413, 'request body too large');
+    }
+    $input = fopen('php://input', 'rb');
+    // Small keystroke requests stay in memory. Larger requests spill to
+    // temporary storage, keeping PHP memory bounded even for custom limits.
+    $body = fopen('php://temp/maxmemory:65536', 'w+b');
+    if (!$input || !$body) proxy_body_error(500, 'cannot buffer request body');
+    $size = @stream_copy_to_stream($input, $body, $limit + 1);
+    if ($size === false || ($size <= $limit && !feof($input))) {
+        proxy_body_error(500, 'cannot buffer request body');
+    }
+    fclose($input);
+    if ($size > $limit) proxy_body_error(413, 'request body too large');
+    if ($declared !== '' && intval($declared) !== $size) {
+        proxy_body_error(400, 'request length mismatch');
+    }
+    if (!rewind($body)) proxy_body_error(500, 'cannot rewind request body');
+    return array($body, $size);
+}
+
+function send_proxy_body($ch, $body) {
+    curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'POST');
+    curl_setopt($ch, CURLOPT_UPLOAD, true);
+    curl_setopt($ch, CURLOPT_INFILE, $body[0]);
+    curl_setopt($ch, CURLOPT_INFILESIZE, $body[1]);
+}
+
 // Generic JSON-endpoint passthrough. Forwards REQUEST_METHOD, the full
 // query string (already in $url) and, for POST, the raw body. Timeouts
 // match the old per-mode helpers: GET 50s (the /api/output long-poll
 // parks up to ~10s and proxies may add latency), POST 30s, DELETE 10s.
-function proxy_pass($url) {
+function proxy_pass($url, $body) {
     $method = isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : 'GET';
     if ($method !== 'GET' && $method !== 'POST' && $method !== 'DELETE') {
         // Old proxy_post silently coerced e.g. PUT into a backend POST;
@@ -292,8 +371,8 @@ function proxy_pass($url) {
     $ch = backend_curl($url);
     $extra = array();
     if ($method === 'POST') {
-        curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, file_get_contents('php://input'));
+        send_proxy_body($ch, $body);
+        $extra[] = 'Expect:';
         $extra[] = 'Content-Type: application/json';
         // Placement can copy the staged file across remote filesystems.
         $timeout = isset($_GET['action']) && $_GET['action'] === 'upload_finalize' ? 0 : 30;
@@ -530,7 +609,7 @@ function proxy_stream($url) {
 // verbatim and UNBUFFERED, chunk by chunk as the backend writes it, and
 // its status is the backend's (410 "channel unknown" makes the browser
 // open a new channel, so it must not become a 200 or a 502).
-function proxy_sealed($url) {
+function proxy_sealed($url, $body) {
     $method = isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : 'GET';
     if ($method !== 'POST') {
         header('HTTP/1.1 405 Method Not Allowed');
@@ -547,8 +626,7 @@ function proxy_sealed($url) {
 
     $sent_headers = false;
     $ch = backend_curl($url);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, file_get_contents('php://input'));
+    send_proxy_body($ch, $body);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
     curl_setopt($ch, CURLOPT_HEADER, false);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);

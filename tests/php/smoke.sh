@@ -77,7 +77,7 @@ PHP_PORT=$(free_port)
 # holds, and the echo asserts below would fail loudly otherwise.
 # output_buffering=0: a production php.ini buffers 4 KiB, which would
 # let a stray notice slip out without breaking the status code.
-WEBSH_SOCKET=$STUB_SOCK php -d display_errors=1 -d error_reporting=-1 \
+WEBSH_MAX_BODY_SIZE=4096 WEBSH_SOCKET=$STUB_SOCK php -d display_errors=1 -d error_reporting=-1 \
   -d output_buffering=0 -S 127.0.0.1:$PHP_PORT -t . >/dev/null 2>&1 &
 PHP_PID=$!
 
@@ -95,6 +95,40 @@ json_ok() {
   printf '%s' "$2" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null \
     || fail "$1: response is not clean JSON" "$2"
 }
+
+# JSON has a small operator-configured limit; exercise both length-bearing
+# and streamed requests without sending a large payload to the proxy.
+python3 - "$PHP_PORT" <<'PY_LIMIT'
+import http.client
+import json
+import sys
+
+for length, expected in ((4096, 200), (4097, 413)):
+    for chunked in (False, True):
+        conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=5)
+        payload = b'"' + b'x' * (length - 2) + b'"'
+        body = iter((payload[:2000], payload[2000:])) if chunked else payload
+        conn.request('POST', '/api.php?action=input', body=body,
+                     headers={'Content-Type': 'application/json'}, encode_chunked=chunked)
+        response = conn.getresponse()
+        status, data = response.status, json.loads(response.read())
+        conn.close()
+        assert status == expected, (length, chunked, status)
+        if status == 200:
+            assert data['body'].encode() == payload
+
+PY_LIMIT
+
+# The sealed limit includes envelope overhead. Exercise oversized length
+# metadata in a private SAPI simulation; the request carries zero bytes.
+code=$(WEBSH_SOCKET="$STUB_SOCK" WEBSH_MAX_BODY_SIZE=4096 php -r '
+    $_SERVER["REQUEST_METHOD"] = "POST";
+    $_GET["action"] = "sealed";
+    $_SERVER["CONTENT_LENGTH"] = strval(intdiv((8 * 1024 * 1024 + 65536) * 4, 3) + 1025);
+    register_shutdown_function(function () { fwrite(STDERR, strval(http_response_code())); });
+    require "api.php";
+' 2>&1 >"$WORK/sealed-limit.json")
+[ "$code" = 413 ] || fail "oversized sealed declaration" "$code"
 
 # 1. ping proxies through (and proves ensure_backend saw a live backend).
 r=$(curl -fsS "http://127.0.0.1:$PHP_PORT/api.php?action=ping")
