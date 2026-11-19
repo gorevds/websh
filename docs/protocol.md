@@ -287,6 +287,12 @@ Reply `{"ok": true}`.
 Remote directory listing. Reply: `{"path": abs, "entries":
 [{"name", "type": "d|f|l|o", "size", "mtime"}, ...]}`.
 
+If a filename cannot round-trip as UTF-8, or contains the replacement
+character U+FFFD, it is omitted. Optional `skipped_names` counts omitted
+rows. A directory with an ambiguous path returns an error without entries.
+Older clients can still send cached display names, so file operations
+also reject ambiguous paths. A valid UTF-8 symlink name remains usable.
+
 `cwd=1` ignores `path` and lists the pane's current working directory
 instead, so "where am I" and "what is there" stay one ssh roundtrip.
 Only tmux-backed sessions can resolve one (via `#{pane_current_path}`);

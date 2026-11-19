@@ -9073,6 +9073,10 @@ function loadFbDir(path, o) {
         fbLoadFailed(list, path, o, r.error || 'Failed to load');
         return;
       }
+      if (r.path.includes('\ufffd')) {
+        fbLoadFailed(list, path, o, 'This directory path cannot be identified safely. Use the terminal.');
+        return;
+      }
       // A fresh directory starts unfiltered — a filter left over from
       // the previous listing would silently hide most of the new one.
       // A re-list of the SAME directory (after rm/mv/mkdir) keeps it.
@@ -9081,7 +9085,7 @@ function loadFbDir(path, o) {
       }
       setFbPath(r.path);
       _fbListedSid = reqSid;
-      renderFbEntries(r.entries, r.path);
+      renderFbEntries(r.entries, r.path, r.skipped_names || 0);
     })
     .catch(e => {
       if (stale() || (e && e.name === 'AbortError')) return;
@@ -9131,7 +9135,11 @@ function reloadFbDir() {
   if (_fbCurPath) loadFbDir(_fbCurPath);
 }
 
-function renderFbEntries(entries, absPath) {
+function renderFbEntries(entries, absPath, skipped = 0) {
+  // An older server may still return replacement-decoded names.
+  let usable = entries.filter(e => !e.name.includes('\ufffd'));
+  skipped += entries.length - usable.length;
+  entries = usable;
   let list = $('fbList');
   // Every row here is about to be replaced, so an armed confirmation
   // from the previous listing no longer refers to anything on screen.
@@ -9191,9 +9199,11 @@ function renderFbEntries(entries, absPath) {
     makeFbRowKeyboardable(row);
     list.appendChild(row);
   }
-  if (!entries.length) {
+  if (skipped || !entries.length) {
     let m = document.createElement('div');
-    m.className = 'fb-msg'; m.textContent = 'Empty directory';
+    m.className = 'fb-msg';
+    m.textContent = skipped ? skipped + (skipped === 1 ? ' name hidden' : ' names hidden') +
+      '. Use the terminal to access filenames the browser cannot identify safely.' : 'Empty directory';
     list.appendChild(m);
   }
   // Apply the dotfile toggle and any active name filter to the fresh rows.

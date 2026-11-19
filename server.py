@@ -2236,6 +2236,19 @@ def _side_channel_status(msg):
     return 502
 
 
+_UNADDRESSABLE_NAME = "This path cannot be identified safely by the file browser. Use the terminal."
+
+
+def _ambiguous_file_path(path):
+    # Older clients cached replacement-decoded names. Even a literal U+FFFD
+    # in a valid UTF-8 name can be another file's cached display label.
+    return isinstance(path, str) and ("\ufffd" in path or re.search(r"[\ud800-\udfff]", path) is not None)
+
+
+class _DirectoryEntries(list):
+    skipped_names = 0
+
+
 def _sh_b64(var, b64):
     """Shell fragment assigning the base64-decoded value to $var, exactly.
     A bare `var=$(... | base64 -d)` would let command substitution strip
@@ -3876,6 +3889,8 @@ class SSHSession(object):
         Returns (ok, final_path_or_error)."""
         if dest_dir is None and (not self.persistent or not self.slot_id):
             return False, "non-persistent"
+        if _ambiguous_file_path(dest_dir) or _ambiguous_file_path(final_name):
+            return False, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return False, "control socket not ready"
 
@@ -3992,7 +4007,9 @@ class SSHSession(object):
         if not self._mux_ready():
             return None, None, "control socket not ready"
 
-        b64 = base64.b64encode(remote_path.encode("utf-8")).decode("ascii")
+        if not pane_cwd and _ambiguous_file_path(remote_path):
+            return None, None, _UNADDRESSABLE_NAME
+        b64 = base64.b64encode(("" if pane_cwd else remote_path).encode("utf-8")).decode("ascii")
         # Entry rows are NUL-terminated (not \n) so filenames containing
         # an embedded newline don't split a row in half. The PWD: line
         # before the entries is NUL-terminated too: a directory whose
@@ -4086,7 +4103,12 @@ class SSHSession(object):
         abs_path = remote_path
         nul = raw.find(b"\0")
         if nul >= 0 and raw[:4] == b"PWD:":
-            abs_path = raw[4:nul].decode("utf-8", "replace")
+            try:
+                abs_path = raw[4:nul].decode("utf-8")
+            except UnicodeDecodeError:
+                return None, None, _UNADDRESSABLE_NAME
+            if _ambiguous_file_path(abs_path):
+                return None, None, _UNADDRESSABLE_NAME
             raw = raw[nul + 1:]
 
         # S records are GNU metadata; all other records are the same
@@ -4100,16 +4122,23 @@ class SSHSession(object):
                 metadata[parts[3][2:]] = parts[1:3]
             elif row:
                 rows.append(row)
-        entries = []
+        entries = _DirectoryEntries()
         for row in rows:
             raw_parts = row.split(b"\t", 3)
             if len(raw_parts) == 4 and raw_parts[3] in metadata:
                 raw_parts[1:3] = metadata[raw_parts[3]]
                 row = b"\t".join(raw_parts)
-            parts = row.decode("utf-8", "replace").split("\t", 3)
+            try:
+                parts = row.decode("utf-8").split("\t", 3)
+            except UnicodeDecodeError:
+                entries.skipped_names += 1
+                continue
             if len(parts) != 4 or not parts[3]:
                 continue
             ftype, size_s, mtime_s, name = parts
+            if _ambiguous_file_path(name):
+                entries.skipped_names += 1
+                continue
             entry = {
                 "name": name,
                 "type": "l" if ftype == "L" else ftype,
@@ -4139,6 +4168,8 @@ class SSHSession(object):
         they mean it. Symlinks are unlinked, never followed — hence the
         `! -L` guard, without which a link to a directory would send
         rmdir at the link's target."""
+        if _ambiguous_file_path(abs_path):
+            return False, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return False, "control socket not ready"
 
@@ -4184,6 +4215,8 @@ class SSHSession(object):
         showing) already exists, and refusing to create intermediate
         levels keeps a fat-fingered path from quietly making a tree.
         Returns (ok, error_string)."""
+        if _ambiguous_file_path(abs_path):
+            return False, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return False, "control socket not ready"
 
@@ -4210,6 +4243,8 @@ class SSHSession(object):
         an attacker-chosen absolute path (the HTTP layer also rejects a
         new_name containing '/'). Refuses to clobber an existing target.
         Returns (ok, error_string)."""
+        if _ambiguous_file_path(abs_path) or _ambiguous_file_path(new_name):
+            return False, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return False, "control socket not ready"
 
@@ -4264,6 +4299,8 @@ class SSHSession(object):
         Subprocess stdout starts with a header "OK\\t<size>\\n" or
         "ERR\\t<msg>\\n" so the caller can detect failure before
         sending HTTP response headers."""
+        if _ambiguous_file_path(remote_path):
+            return None, _UNADDRESSABLE_NAME
         if not self._mux_ready():
             return None, "control socket not ready"
 
@@ -6802,6 +6839,8 @@ class Handler(BaseHTTPRequestHandler):
         # Same rules as rm/mkdir/mv: absolute, no NUL, not bare "/"-padding.
         # A non-string (or a relative path) is a client bug, not a request
         # to fall back to the pane's cwd - reject it rather than guess.
+        if self._refuse_undecodable(dest_dir) or self._refuse_undecodable(final):
+            return
         if dest_dir is not None and self._bad_dest_dir(dest_dir):
             self._json({"error": "invalid dir"}, 400)
             return
@@ -6881,12 +6920,17 @@ class Handler(BaseHTTPRequestHandler):
         if session is None:
             return
 
+        if not pane_cwd and self._refuse_undecodable(path):
+            return
         entries, abs_path, err = session.list_dir(path, pane_cwd=pane_cwd)
         if err:
             self._json({"error": err}, 502)
             return
         session.last_activity = time.time()
-        self._json({"path": abs_path, "entries": entries})
+        reply = {"path": abs_path, "entries": entries}
+        if getattr(entries, "skipped_names", 0):
+            reply["skipped_names"] = entries.skipped_names
+        self._json(reply)
 
     def _rm(self):
         """POST /api/rm {session_id, path}
@@ -6930,15 +6974,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": True, "already_gone": True} if gone else {"ok": True})
 
     def _refuse_undecodable(self, path):
-        """list_dir decodes remote names that are not valid UTF-8 with
-        U+FFFD replacements, so such a row can never name its file again:
-        a delete used to find nothing and report "already deleted" with
-        the file still there, rename said 404, download "not found". Say
-        what is actually wrong instead. Returns True when refused."""
-        if isinstance(path, str) and "\ufffd" in path:
-            self._json({"error": "this name is not valid UTF-8 and cannot "
-                        "be handled here - use the terminal",
-                        "code": "undecodable_name"}, 400)
+        """Reject ambiguous paths from cached listings before dispatch."""
+        if _ambiguous_file_path(path):
+            self._json({"error": _UNADDRESSABLE_NAME, "code": "undecodable_name"}, 400)
             return True
         return False
 
@@ -6979,6 +7017,8 @@ class Handler(BaseHTTPRequestHandler):
         sid = body.get("session_id", "")
         path = body.get("path", "")
         # The new directory's own name must be a real name, not . / ..
+        if self._refuse_undecodable(path):
+            return
         if self._bad_abs_path(path) or self._bad_name(path.rstrip("/").rsplit("/", 1)[-1]):
             self._json({"error": "invalid path"}, 400)
             return
@@ -7012,7 +7052,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._bad_abs_path(path):
             self._json({"error": "invalid path"}, 400)
             return
-        if self._refuse_undecodable(path):
+        if self._refuse_undecodable(path) or self._refuse_undecodable(name):
             return
         if self._bad_name(name):
             self._json({"error": "invalid name"}, 400)

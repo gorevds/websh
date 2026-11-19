@@ -478,7 +478,11 @@ GNU `stat` avoids one metadata process per entry while preserving filename,
 size, timestamp and symlink semantics, including newline-containing names.
 Other dialects use the compatibility fallback when raw filename identity
 cannot be preserved; uutils can replace invalid UTF-8 bytes in `%n`, so its
-lossy filename output must never match metadata to the wrong entry. Listing prefetch is read-only and scoped to one
+lossy filename output must never match metadata to the wrong entry.
+A file-browser row and its directory must identify the original path
+byte-for-byte. Omit and count ambiguous row names, reject an ambiguous
+working directory, and refuse actions against old replacement-decoded paths.
+Listing prefetch is read-only and scoped to one
 pane, session and known nonempty OSC 7 directory. With unknown current
 directory, every open resolves a fresh listing; background results cannot
 safely establish that the shell stayed in the same place. Known directories
