@@ -32,7 +32,7 @@ class TestDirectoryIdentity(unittest.TestCase):
                 h = server.Handler.__new__(server.Handler)
                 h.path = '/api/' + action + '?' + urlencode(body)
                 h._side_channel_throttled = lambda: False
-                h._json_body = lambda: body
+                h._json_body = Mock(return_value=body)
                 h._json = Mock()
                 h._require_session = Mock(return_value=Mock())
                 getattr(h, '_' + action)()
