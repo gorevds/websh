@@ -232,6 +232,21 @@ last version change. A repeat deployment of the same commit or an
 unsuccessful fetch preserves that rollback point. Run one deployment at
 a time per checkout.
 
+To deploy a locally tested commit before publishing it, record its full SHA
+and create a bundle in the development checkout:
+
+```bash
+sha=$(git rev-parse HEAD)
+git bundle create /path/to/websh-candidate.bundle HEAD
+sudo scripts/deploy.sh candidate "$sha" /path/to/websh-candidate.bundle
+```
+
+The service user must be able to read the bundle or local repository
+supplied as the third argument. Omit the source when the installation
+already contains the commit. Candidate deployment selects that exact
+commit, verifies the live frontend against its Git blobs, and supports
+the same rollback command. Remote branches stay unchanged.
+
 ### Multiple instances
 
 Run several isolated websh instances on one box (per team, per

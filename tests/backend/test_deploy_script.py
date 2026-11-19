@@ -70,3 +70,22 @@ class TestDeploymentRevisions(unittest.TestCase):
         self.deploy(success=False)
         self.deploy('rollback')
         self.assertEqual(self.git('-C', self.app, 'rev-parse', 'HEAD'), self.a)
+
+    def test_candidate_ship_exact_local_commit(self):
+        candidate = self.base / 'candidate'
+        self.git('clone', '-q', self.source, candidate)
+        self.git('-C', candidate, 'config', 'user.email', 'test@localhost')
+        self.git('-C', candidate, 'config', 'user.name', 'Release test')
+        (candidate / 'index.html').write_text('candidate-only content')
+        self.git('-C', candidate, 'commit', '-qam', 'C')
+        sha = self.git('-C', candidate, 'rev-parse', 'HEAD')
+        self.deploy('candidate', sha, str(candidate))
+        self.assertEqual(self.git('-C', self.app, 'rev-parse', 'HEAD'), sha)
+        self.assertEqual(self.git('-C', self.source, 'rev-parse', 'HEAD'), self.b)
+        self.deploy('candidate', sha)
+        self.deploy('rollback')
+        self.assertEqual(self.git('-C', self.app, 'rev-parse', 'HEAD'), self.a)
+
+    def test_candidate_rejects_moving_reference(self):
+        self.deploy('candidate', 'main', str(self.source), success=False)
+        self.assertEqual(self.git('-C', self.app, 'rev-parse', 'HEAD'), self.a)
