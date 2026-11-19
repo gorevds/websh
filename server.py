@@ -2282,13 +2282,16 @@ def _host_trust_policy(host, port, username, options):
                             stdin=subprocess.DEVNULL, timeout=5, check=True)
     config = dict(line.split(" ", 1) for line in result.stdout.decode().splitlines()
                   if " " in line)
+    strict = config.get("stricthostkeychecking", "ask")
     if config.get("knownhostscommand", "none") != "none":
-        return "external"
-    if (any(k.lower() in _HOST_TRUST_OPTIONS - {"stricthostkeychecking"} for k in options)
+        return "external", strict
+    if (any(k.lower() in _HOST_TRUST_OPTIONS - {"stricthostkeychecking"}
+            or (k.lower() == "stricthostkeychecking" and str(v).lower() == "ask")
+            for k, v in options.items())
             or config.get("verifyhostkeydns", "false") not in ("false", "no")
             or config.get("checkhostip", "no") not in ("false", "no")
             or config.get("stricthostkeychecking") in ("true", "yes", "accept-new")):
-        return "operator"
+        return "operator", strict
     hostname = config.get("hostname", host)
     lookup = config.get("hostkeyalias") or (hostname if port == 22 else "[{}]:{}".format(hostname, port))
     for setting in ("globalknownhostsfile", "userknownhostsfile"):
@@ -2297,14 +2300,14 @@ def _host_trust_policy(host, port, username, options):
                 continue
             filename = os.path.expanduser(filename)
             if "%" in filename or "$" in filename:
-                return "operator"  # let OpenSSH resolve its own tokens
+                return "operator", strict  # let OpenSSH resolve its own tokens
             if os.path.exists(filename):
                 check = subprocess.run(["ssh-keygen", "-F", lookup, "-f", filename],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        timeout=3)
                 if check.returncode != 1:  # match (hashed names included), or error
-                    return "operator"
-    return "browser"
+                    return "operator", strict
+    return "browser", "yes"
 
 
 class SSHSession(object):
@@ -2440,7 +2443,7 @@ class SSHSession(object):
         self.host_key_policy = None
         try:
             if host_key_pin is not None:
-                policy = _host_trust_policy(host, port, username, self._ssh_options)
+                policy, native_strict = _host_trust_policy(host, port, username, self._ssh_options)
                 if policy == "external" and host_key_pin:
                     raise ValueError("This saved pin cannot be combined with the operator's "
                                      "KnownHostsCommand. Contact the SSH administrator.")
@@ -2451,13 +2454,10 @@ class SSHSession(object):
                     with open(os.path.join(self._host_key_dir.name, "approved"),
                               "w", encoding="ascii") as f:
                         f.write(host_key_pin)
-                strict = next((str(v).strip().lower() for k, v in self._ssh_options.items()
-                               if k.lower() == "stricthostkeychecking"), "")
-                if policy == "browser" or strict in ("no", "off", "false"):
-                    self._ssh_options = {k: v for k, v in self._ssh_options.items()
-                                         if k.lower() != "stricthostkeychecking"}
-                if not any(k.lower() == "stricthostkeychecking" for k in self._ssh_options):
-                    self._ssh_options["StrictHostKeyChecking"] = "yes"
+                self._ssh_options = {k: v for k, v in self._ssh_options.items()
+                                     if k.lower() != "stricthostkeychecking"}
+                self._ssh_options["StrictHostKeyChecking"] = (
+                    native_strict if native_strict in ("ask", "accept-new") else "yes")
             if key:
                 self._key_file = self._write_key(key)
             self._spawn(host, port, username, cols, rows)
@@ -5046,6 +5046,7 @@ class Handler(BaseHTTPRequestHandler):
 
     _POST_ROUTES = {
         "connect":         "_connect",
+        "connect_pinned":  "_connect_pinned",
         "input":           "_input",
         "output_many":     "_output_many",
         "resize":          "_resize",
@@ -5593,7 +5594,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── Connect ─────────────────────────────────────────────────────
 
-    def _connect(self):
+    def _connect_pinned(self):
+        self._connect(require_pin=True)
+
+    def _connect(self, require_pin=False):
         # Rate limit by IP
         ip = self._client_ip()
         t0 = time.time()
@@ -5611,7 +5615,7 @@ class Handler(BaseHTTPRequestHandler):
         rows = clamp(body.get("rows"), MIN_ROWS, MAX_ROWS, 24)
         is_bg = bool(body.get("background", False))
         host_key_pin = body.get("host_key_pin")
-        if "host_key_pin" in body and host_key_pin != "":
+        if (require_pin or "host_key_pin" in body) and host_key_pin != "":
             try:
                 _host_key_fingerprint(host_key_pin)
             except (ValueError, TypeError):

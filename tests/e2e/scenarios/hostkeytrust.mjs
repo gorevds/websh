@@ -55,7 +55,7 @@ export async function run({b,t}) {
     // Same entry point as a saved card. The modal is answered through
     // its ordinary buttons; its first POST must not expose a session.
     const body = {host:'127.0.0.1',port,username:cfg.user,password:cfg.password,cols:80,rows:24};
-    await b.ev(`(() => { window.__pinReply=null; connectWithHostKey(${JSON.stringify(body)},'127.0.0.1',${port},true,()=>true).then(r=>{window.__pinReply=r;});return true;})()`);
+    await b.ev(`(() => { window.__pinReply=null; connectWithHostKey(${JSON.stringify(body)},'127.0.0.1',${port},true,new AbortController().signal).then(r=>{window.__pinReply=r;});return true;})()`);
     const ready = await until(()=>b.ev("!!window.__pinReply || !document.getElementById('sshHostKeyOv').classList.contains('h')"),10000);
     if (ready<0) throw Error('SSH verification timed out');
   };

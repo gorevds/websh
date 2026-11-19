@@ -62,7 +62,8 @@ non-persistent sessions. Errors: `429` rate limit / session caps,
 `403` deny-list or user-list rejection, `404` unknown named
 connection / saved entry, `400` validation, `500` spawn failure.
 
-Servers advertising `host_key_pin: true` in config accept an optional
+Servers advertising `host_key_pin: true` in config support a separate
+`POST /api/connect_pinned` with the same connect fields and a required
 `host_key_pin` string. Send an empty string for first use, or the confirmed
 OpenSSH public host key (algorithm, space, base64). If confirmation is
 required the server closes that SSH attempt and returns HTTP 409 with
@@ -70,8 +71,8 @@ required the server closes that SSH attempt and returns HTTP 409 with
 `fingerprint`. After explicit confirmation, start a new connection with
 the accepted key. A negotiated successful response includes
 `host_key_policy: "browser"` for a pinned handshake or `"operator"` for
-an operator-managed policy. Omitting the request field retains legacy
-connect behaviour.
+an operator-managed policy. Older servers reject the pinned action before
+starting SSH. The original `connect` action retains legacy behaviour.
 
 ### POST /api/input
 Body: `session_id`, `data` (UTF-8 keystrokes). Reply:

@@ -19,10 +19,12 @@ run websh on a machine you don't share.
 When saving a connection, the browser asks for confirmation of its
 OpenSSH SHA256 host fingerprint. Compare it with an independently
 obtained fingerprint from the server administrator. The browser remembers
-the public key per host and port within this deployment. A changed key
+the public key in IndexedDB per host and port within this deployment. A changed key
 opens a new confirmation dialog with both fingerprints. Cancelling ends
-the attempt before SSH authenticates to that host. Subsequent connections
-from this browser to a remembered destination apply the same check.
+the attempt before SSH authenticates to that host. Subsequent saved-card
+connections and restored saved panes apply the same check. An accepted
+rotation is saved after the new handshaking connection returns. A competing
+decision in another tab closes the stale connection.
 
 Host pinning uses OpenSSH 8.5 or later on the websh server. OpenSSH checks
 the actual handshake before offering SSH credentials. Configured host
