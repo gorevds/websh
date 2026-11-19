@@ -49,6 +49,7 @@ async function vaultRace(b, t) {
 }
 
 async function uploads(b, t, id, dir) {
+  fs.symlinkSync("removed-target",path.join(dir,"report.txt"));
   const replies = await page(b, async (pane, dir) => {
     const sid = panes[pane].sid;
     const upload = async i => {
@@ -56,12 +57,15 @@ async function uploads(b, t, id, dir) {
       const url = API + '?action=upload&session_id=' + encodeURIComponent(sid) + '&path=' + tmp;
       const res = await apiFetch(url, {method:'POST',body:new TextEncoder().encode('body-' + i)});
       if (!res.ok) throw Error('failed staging test file: HTTP ' + res.status);
-      return api('upload_finalize', {body:{session_id:sid, tmp, final:'report.txt',dir}});
+      return tmp;
     };
-    return Promise.all([upload(1),upload(2)]);
+    const staged = await Promise.all([upload(1),upload(2)]);
+    return Promise.all(staged.map(tmp => api('upload_finalize',
+      {body:{session_id:sid,tmp,final:'report.txt',dir}})));
   }, id, dir);
   const valid = replies.every(r => !r.error && r.path && path.dirname(r.path) === dir);
   t.ok(valid && replies[0].path !== replies[1].path, 'both uploads reported distinct paths');
+  t.ok(fs.lstatSync(path.join(dir,'report.txt')).isSymbolicLink(), 'concurrent uploads preserved the existing link');
   if (valid) t.ok(replies.every((r,i) => fs.readFileSync(r.path,'utf8') === 'body-' + (i + 1)),
     'the two uploaded files contain their original bytes');
 }
@@ -92,7 +96,7 @@ async function downloads(b, t, pane, dir) {
         return ok;
       };
       for (const row of document.querySelectorAll('#fbList .fb-row')) {
-        if (['report.txt','report(1).txt'].includes(row.dataset.name)) fbToggleRow(row,false);
+        if (['report(1).txt','report(2).txt'].includes(row.dataset.name)) fbToggleRow(row,false);
       }
       fbBulkDownload();
       return true;
@@ -118,7 +122,7 @@ export async function run({b,t}) {
     const i = await b.connect({persistent:false});
     const pane = await b.ev('Object.keys(panes)[' + i + ']');
     const output = path.join(dir,'pty');
-    await b.type(i, 'printf WS_PARTIAL_TEST > ' + output + '\r');
+    await b.type(i, 'printf WS_PARTIAL_TEST >> ' + output + '\r');
     t.ok(await until(() => fs.existsSync(output) && fs.readFileSync(output,'utf8') === 'WS_PARTIAL_TEST',5000) >= 0,
       'interrupted first PTY write delivered the full command, exactly once');
     await uploads(b,t,pane,dir);
