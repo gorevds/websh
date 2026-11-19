@@ -6588,6 +6588,33 @@ function _idbDelete(key) {
   }));
 }
 
+// Read both scoped slots and clear them in one transaction. A failed
+// request rolls the whole deletion back, retaining the pair for a retry.
+async function clearVaultForSignOut() {
+  let db = await _idbOpen();
+  try {
+    return await new Promise((resolve, reject) => {
+      let tx = db.transaction(IDB_STORE, 'readwrite');
+      let store = tx.objectStore(IDB_STORE);
+      let idSlot = _idbScopedKey(IDB_VAULT_ID_KEY), keySlot = _idbScopedKey(IDB_K_KEY);
+      try {
+        let id = store.get(idSlot), key = store.get(keySlot);
+        store.delete(keySlot);
+        store.delete(idSlot);
+        tx.oncomplete = () => resolve({id: id.result, hadKey: !!key.result});
+        tx.onabort = () => reject(tx.error || new Error('Vault deletion aborted'));
+      } catch (e) {
+        // A synchronous exception after scheduling the first delete must
+        // also roll it back.
+        tx.abort();
+        reject(e);
+      }
+    });
+  } finally {
+    db.close();
+  }
+}
+
 // isolate_storage support: scope IDB keys by URL path the same way
 // storageKey() scopes localStorage. Two deployments on the same origin
 // at different paths thus get independent vault keys + vault_ids.
@@ -6638,6 +6665,9 @@ async function ensureVaultPair() {
     let idRead = store.get(idSlot), keyRead = store.get(keySlot);
     let id, key, created;
     keyRead.onsuccess = () => {
+      // A first save may still be generating a candidate when this tab
+      // signs out. Never recreate its browser key after the committed wipe.
+      if (_vaultRecentlySignedOut) { tx.abort(); return; }
       // Requests complete in submission order within a transaction.
       created = !idRead.result;
       id = idRead.result || _generateBase32Id();
@@ -10424,7 +10454,7 @@ function openSignOutModal() {
   // iterates, so what we show is exactly what we'll delete.
   if (scope) {
     let list = loadSaved();
-    let vaultRows = list.filter(c => c.conn_id);
+    let vaultRows = Array.isArray(list) ? list.filter(c => c && c.conn_id) : [];
     let names = vaultRows.map(c => c.name || (c.user + '@' + c.host));
     if (vaultRows.length === 0) {
       scope.textContent = 'No vault-backed cards are stored in this browser. ' +
@@ -10446,81 +10476,86 @@ function closeSignOutModal() {
   _signOutTrap.close();
 }
 
+let signOutInProgress = false;
 async function confirmSignOut() {
+  if (signOutInProgress) return;
+  signOutInProgress = true;
   let confirm = $('signOutConfirm');
   let status = $('signOutStatus');
   if (confirm) confirm.disabled = true;
   if (status) { status.textContent = 'Deleting saved credentials…'; status.className = 'tm-status'; }
-  // Best-effort: tell the server to drop each blob in this vault. We
-  // continue on per-row failure (404/network) — the local wipe still
-  // happens, and the orphaned server-side blob (if any) is just a
-  // namespace squat with no plaintext leak.
-  //
-  // Use the non-minting variant: on a fresh tab where the user clicks
-  // Sign Out without ever having signed in, ensureVaultId() would MINT
-  // a vault_id just to delete it on the next line, and worse —
-  // _broadcastSignedOut at the end would still fire, telling sibling
-  // tabs to invalidate their active vault session for nothing.
-  // `preexisting` records whether there was ever anything to sign out;
-  // the pane teardown / broadcast are gated on it.
-  let vault_id = null;
-  try { vault_id = await ensureVaultIdIfPresent(); } catch (e) {}
-  let preexisting = !!vault_id;
-  let list = loadSaved();
-  for (let c of list) {
-    if (!vault_id || !c.conn_id) continue;
-    let q = '&vault_id=' + encodeURIComponent(vault_id) +
-            '&conn_id='  + encodeURIComponent(c.conn_id);
-    try { await api('save_delete', {query: q, body: {}}); } catch (e) {}
-  }
-  // Local wipe: IDB (K + vault_id), saved-card list, pane-secrets.
-  try { await _idbDelete(IDB_K_KEY); } catch (e) {}
-  try { await _idbDelete(IDB_VAULT_ID_KEY); } catch (e) {}
-  saveSaved([]);
-  try { sessionStorage.removeItem(storageKey(SS_PANE_SECRETS_KEY)); } catch (e) {}
-  // Filter vault entries out of the pane manifest in localStorage.
-  // Without this, an open vault-backed pane's record survives the wipe
-  // and the next F5 would hit connectPane's vault branch with no key
-  // → silently mint a fresh K (the original Finding 1 scenario). We
-  // filter rather than nuking the whole manifest so any non-vault
-  // panes (manual / named) the user had open still restore on F5.
   try {
-    let raw = localStorage.getItem(storageKey(PANES_KEY));
+    let records = loadSaved();
+    let list = Array.isArray(records) ? records : [];
+    let vault = await clearVaultForSignOut();
+    let hadVault = !!(vault.id || vault.hadKey || _vaultIdCache || _vaultKeyCache);
+    if (hadVault) {
+      invalidateVaultCache();
+      _vaultRecentlySignedOut = true;
+      _disconnectAllVaultPanesForNoKey();
+      _broadcastSignedOut();
+    }
+    // An orphaned server blob cannot be decrypted once the browser key
+    // is gone. Server cleanup remains best effort, using the committed
+    // transaction's original ID even if local storage cleanup fails.
+    let remoteCleanup = async () => {
+      for (let c of list) {
+        if (!vault.id || !c || typeof c.conn_id !== 'string') continue;
+        let q = '&vault_id=' + encodeURIComponent(vault.id) +
+                '&conn_id=' + encodeURIComponent(c.conn_id);
+        try { await api('save_delete', {query: q, body: {}}); } catch (e) {}
+      }
+    };
+    let remote = remoteCleanup();
+    let secretsKey = storageKey(SS_PANE_SECRETS_KEY);
+    let hadState = hadVault || list.length || sessionStorage.getItem(secretsKey);
+    sessionStorage.removeItem(secretsKey);
+    // Preserve non-vault panes during sign-out.
+    let manifestKey = storageKey(PANES_KEY);
+    let raw = localStorage.getItem(manifestKey);
     if (raw) {
-      let m = JSON.parse(raw);
+      let m;
+      try { m = JSON.parse(raw); }
+      catch (e) {
+        let err = new Error('The saved pane layout is unreadable. Repair the "' +
+          manifestKey + '" entry in this site’s local storage, or remove that entry to ' +
+          'reset the saved layout. Then retry sign-out.');
+        err.manifest = true;
+        throw err;
+      }
       if (m && m.panes) {
-        let kept = {};
         let dropped = false;
-        Object.keys(m.panes).forEach(k => {
+        for (let k of Object.keys(m.panes)) {
           let rec = m.panes[k];
-          if (rec && (rec.via === 'vault' || rec.conn_id)) { dropped = true; return; }
-          kept[k] = rec;
-        });
+          if (rec && (rec.via === 'vault' || rec.conn_id)) {
+            delete m.panes[k];
+            dropped = true;
+          }
+        }
         if (dropped) {
-          m.panes = kept;
           localStorage.setItem(storageKey(PANES_KEY), JSON.stringify(m));
+          hadState = true;
         }
       }
     }
-  } catch (e) {}
-  // Tear down any live vault-backed panes in this tab — they're now
-  // running with a key that was just wiped from disk, so the next
-  // disconnect/reconnect would silently re-mint a fresh K. Only fire
-  // the broadcast + tear-down when there was a vault to sign out of:
-  // on the empty-vault path no panes exist and there's nothing to
-  // signal sibling tabs about.
-  if (preexisting) {
-    _disconnectAllVaultPanesForNoKey();
-    invalidateVaultCache();
-    _vaultRecentlySignedOut = true;
-    _broadcastSignedOut();
+    saveSaved([]);
+    await remote;
+    closeSignOutModal();
+    renderSaved();
+    showToast(hadState
+      ? 'Signed out. All saved credentials in this browser have been removed.'
+      : 'No saved credentials in this browser to remove.', '');
+  } catch (e) {
+    let msg = 'Sign-out is incomplete. ' + (e && e.manifest ? e.message :
+      'Browser storage could not be cleared. Retry to finish.');
+    if (status) { status.textContent = msg; status.className = 'tm-status err'; }
+    if (confirm) confirm.disabled = false;
+    showToast(msg, 'err');
+  } finally {
+    signOutInProgress = false;
   }
-  closeSignOutModal();
-  renderSaved();
-  showToast(preexisting
-    ? 'Signed out. All saved credentials in this browser have been removed.'
-    : 'No saved credentials in this browser to remove.', '');
 }
+
 function resetOptions(){
   let wasSealed = sealedOn();
   settings = { ...DEFAULT_SETTINGS };

@@ -481,3 +481,8 @@ systemd changes. The hardening section is additive and root-only.
 
 The first browser save selects the vault ID and AES key in a single
 IndexedDB readwrite transaction. Concurrent tabs use the same stored pair.
+
+Browser sign-out reads and deletes the vault key and ID in one IndexedDB
+transaction. If the transaction aborts, both entries survive for a retry.
+The interface confirms sign-out after the local credential list, pane
+secrets and vault-backed restore entries have been cleared.
