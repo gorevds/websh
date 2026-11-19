@@ -2674,19 +2674,24 @@ class SSHSession(object):
                                 > PASSWORD_ARM_MAX_SECONDS):
                             self._disarm_password("no prompt within the auth window")
                         elif _is_login_prompt(text) and not self._more_output_soon():
-                            try:
-                                os.write(self.master_fd,
-                                         (self._password + "\n").encode())
-                            except OSError:
-                                break
-                            _log("INFO", "session {} auto-typed password ({} chars){}".format(
-                                self.id, len(self._password),
-                                " [bg]" if self.is_background else ""))
-                            self._password_sent = True
-                            self._password = None
-                            self._pw_buf = b""
-                            self._auth_watch_until = (
-                                time.time() + AUTH_FAIL_WINDOW_SECONDS)
+                            # User input may disarm auto-type while the
+                            # quiet-window check is waiting. Recheck under
+                            # the same lock as every PTY writer.
+                            with self._input_mutex():
+                                if self._password:
+                                    try:
+                                        if not self._write_pty_locked(
+                                                (self._password + "\n").encode(),
+                                                time.monotonic() + 5):
+                                            break
+                                    except InputIncomplete:
+                                        break
+                                    self._password_sent = True
+                                    self._password = None
+                                    self._pw_buf = b""
+                                    self._auth_watch_until = (
+                                        time.time() + AUTH_FAIL_WINDOW_SECONDS)
+                                    _log("INFO", "session {} auto-typed password".format(self.id))
 
                     # After we sent the password, watch for ssh's
                     # "Permission denied" so we don't loop on bad creds.
@@ -3154,7 +3159,9 @@ class SSHSession(object):
         # Keep accepted prefixes in this session even when close races a
         # blocked paste. close() sets alive=False before taking this lock.
         lock = self._input_mutex()
-        deadline = time.monotonic() + 5.0
+        # JS grants 10 s plus 1 s per 20,000 UTF-16 units. Even UTF-8
+        # text occupying three bytes per JS unit fits this wall budget.
+        deadline = time.monotonic() + 8.0 + len(data) / 65536
         if not lock.acquire(timeout=5.0):
             raise InputIncomplete(0)
         try:
@@ -3167,15 +3174,27 @@ class SSHSession(object):
             if getattr(self, "_auth_watch_until", 0) and data.strip(b"\r\n\t "):
                 self._auth_watch_until = 0
             self.last_activity = time.time()
-            fd = self.master_fd
-            written = 0
-            try:
-                # select() followed by a large blocking write can still
-                # hang after the first writable part of the paste.
+            return self._write_pty_locked(data, deadline)
+        finally:
+            lock.release()
+
+    def _write_pty_locked(self, data, deadline):
+        fd = self.master_fd
+        if not self.alive or fd < 0:
+            return False
+        written = 0
+        try:
+            # Readiness alone cannot bound a subsequent blocking write.
+            # The lock pins this fd through teardown and serializes user
+            # input with the password response and tmux fallback commands.
+            blocking = os.get_blocking(fd)
+            if blocking:
                 os.set_blocking(fd, False)
+            try:
                 view = memoryview(data)
+                stall = time.monotonic() + 5.0
                 while written < len(data):
-                    left = deadline - time.monotonic()
+                    left = min(deadline, stall) - time.monotonic()
                     if not self.alive or left <= 0:
                         raise InputIncomplete(written)
                     try:
@@ -3189,14 +3208,16 @@ class SSHSession(object):
                     if not n:
                         raise InputIncomplete(written)
                     written += n
-                return True
-            except OSError:
-                self.alive = False
-                if written:
-                    raise InputIncomplete(written)
-                return False
-        finally:
-            lock.release()
+                    stall = time.monotonic() + 5.0
+            finally:
+                if blocking:
+                    os.set_blocking(fd, True)
+            return True
+        except OSError:
+            self.alive = False
+            if written:
+                raise InputIncomplete(written)
+            return False
 
     def _input_mutex(self):
         # Some callers construct a minimal session without running SSH.
@@ -3315,13 +3336,13 @@ class SSHSession(object):
             return
         target = target_name.encode()
         try:
-            os.write(self.master_fd, b"\x02:kill-session -t " + target + b"\r")
+            if not self.write(b"\x02:kill-session -t " + target + b"\r"):
+                return
             time.sleep(0.4)
             if self.alive:
-                os.write(self.master_fd,
-                         b"\x03tmux kill-session -t " + target + b"\r")
+                self.write(b"\x03tmux kill-session -t " + target + b"\r")
                 time.sleep(0.4)
-        except OSError:
+        except (OSError, InputIncomplete):
             # The fd may close between alive=True and our write (PTY
             # died, peer FIN, etc.) — best-effort, fall through.
             pass
