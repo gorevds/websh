@@ -26,6 +26,23 @@ async function scenario(sealed, kind) {
     assert.equal(request.query.verified, '1');
     return {status:200,headers:{'Content-Type':'application/vnd.websh.download; version=1'},body:wire};
   };
+  if (kind === 'read failure') {
+    const fetch = win.apiFetch;
+    win.apiFetch = async (url,opts) => {
+      const response = await fetch(url,opts);
+      if (!String(url).includes('action=download')) return response;
+      const reader = response.body.getReader();
+      let started = false;
+      return {ok:true, headers:response.headers, body:{getReader:() => ({
+        async read() {
+          if (started) { await reader.cancel(); throw Error('transport lost'); }
+          started=true;
+          const first = await reader.read();
+          return {done:false,value:first.value.subarray(0,7)};
+        }
+      })}};
+    };
+  }
   win.showSaveFilePicker = async () => {
     if (kind === 'picker dismissed') throw new win.DOMException('dismissed', 'AbortError');
     return {createWritable:async () => ({
@@ -74,7 +91,7 @@ async function scenario(sealed, kind) {
 (async () => {
   for (const sealed of [false,true]) {
     for (const kind of ['success','backpressure','truncated','checksum','write failure','close failure',
-                       'picker dismissed','cancel','fallback']) {
+                       'read failure','picker dismissed','cancel','fallback']) {
       try { await scenario(sealed,kind); passed++; }
       catch (e) { failed++; console.log('FAIL '+(sealed?'sealed ':'plain ')+kind+': '+e.stack); }
     }

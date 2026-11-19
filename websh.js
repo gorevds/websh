@@ -8559,14 +8559,26 @@ async function startFastDownload(id, path, o) {
   let settleDelay = (o && o.settleDelay) || 2000;
   let filename = path.split('/').pop() || 'download';
   let ctrl = new AbortController();
-  let download = p.download = {cancelled: false, filename, abort: () => ctrl.abort()};
+  let sink = null, openingSink = null, abortingSink = null;
+  function abortSink() {
+    if (openingSink && !abortingSink) {
+      // A cancellation may race createWritable itself. Wait for that
+      // handle, then release it before another save can claim the slot.
+      abortingSink = openingSink.then(writer => writer.abort()).catch(() => {});
+      openingSink = null;
+    }
+    return abortingSink;
+  }
+  let download = p.download = {cancelled: false, filename, abort: () => {
+    ctrl.abort();
+    return abortSink();
+  }};
   showUploadProgress(p);
   updatePaneBadge(p);
   let verified = !!(serverConfig && serverConfig.download_verified);
   let url = API + '?action=download&session_id=' + encodeURIComponent(p.sid) +
             '&path=' + encodeURIComponent(path) + (verified ? '&verified=1' : '');
   let active = () => p.download === download && !download.cancelled;
-  let sink = null;
   try {
     let fileHandle = null;
     // A picker must be opened in the original user gesture. A bulk queue
@@ -8598,7 +8610,10 @@ async function startFastDownload(id, path, o) {
     if (total > MAX_DOWNLOAD_BYTES) {
       throw new Error('file too large (' + (total / 1048576).toFixed(0) + ' MB)');
     }
-    if (fileHandle && active()) sink = await fileHandle.createWritable();
+    if (fileHandle && active()) {
+      openingSink = fileHandle.createWritable();
+      sink = await openingSink;
+    }
     let chunks = [], received = 0;
     let reader = resp.body.getReader();
     let frames = verified ? verifiedDownloadChunks(reader, total) : null;
@@ -8626,7 +8641,7 @@ async function startFastDownload(id, path, o) {
     if (sink) {
       download.committing = true;
       await sink.close();
-      sink = null;
+      openingSink = null;
     } else {
       let blob = new Blob(chunks, {type: 'application/octet-stream'});
       let a = document.createElement('a');
@@ -8636,16 +8651,16 @@ async function startFastDownload(id, path, o) {
       document.body.removeChild(a);
       URL.revokeObjectURL(a.href);
     }
-    await finishDownload(p, true, null, settleDelay);
+    await finishDownload(p, true, !verified && total === null
+      ? 'File saved (size unverified)' : null, settleDelay);
     return true;
   } catch (e) {
     ctrl.abort();
+    await abortSink();
     if (active()) await finishDownload(p, false, e.message || 'Download failed', settleDelay);
     return false;
   } finally {
-    if (sink) {
-      try { await sink.abort(); } catch (e) {}
-    }
+    await abortSink();
   }
 }
 
@@ -8657,7 +8672,7 @@ function finishDownload(p, success, msg, settleDelay) {
   return settleTransfer(p, 'download', settleDelay || 2000, (bar, text) => {
     if (success) {
       bar.style.width = '100%'; bar.style.background = 'var(--ok)';
-      text.textContent = 'Download complete';
+      text.textContent = msg || 'Download complete';
     } else {
       bar.style.background = 'var(--dg)';
       text.textContent = msg || 'Download failed';
@@ -8665,13 +8680,20 @@ function finishDownload(p, success, msg, settleDelay) {
   });
 }
 
-function cancelDownload(id) {
+async function cancelDownload(id) {
   let p = panes[id];
   if (!p || !p.download) return;
-  if (p.download.cancelled) { dismissTransfer(p, 'download'); return; }
-  if (p.download.committing) return;
-  p.download.cancelled = true;
-  if (p.download.abort) p.download.abort();
+  let dl = p.download;
+  if (dl.cleaning) return;
+  if (dl.cancelled) { dismissTransfer(p, 'download'); return; }
+  if (dl.committing) return;
+  dl.cancelled = true;
+  let cleanup = dl.abort && dl.abort();
+  if (cleanup) {
+    dl.cleaning = true;
+    try { await cleanup; } finally { dl.cleaning = false; }
+    if (p.download !== dl) return;
+  }
   settleTransfer(p, 'download', 2000, (bar, text) => {
     bar.style.background = 'var(--wn)';
     text.textContent = 'Cancelled';

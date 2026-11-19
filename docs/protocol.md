@@ -379,7 +379,8 @@ For individual verified downloads, browsers with an available save picker
 write frames directly to a temporary local writer. A validated end frame
 commits the destination. An interrupted transfer aborts the writer.
 Browsers without the picker, legacy servers, and multi-file queues use
-the bounded in-memory Blob path.
+the bounded in-memory Blob path. On a legacy server sending a file
+without Content-Length the browser reports that its size is unverified.
 
 ### POST /api/save
 Body: `vault_id`, `conn_id`, `host`, `port`, `username`, `iv`, `ct`
