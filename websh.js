@@ -7707,13 +7707,13 @@ function makeUploadMvCmd(finalName, tmpName) {
   return "( " +
     `t="$(printf %s ${bt} | base64 -d; printf .)"; t="$HOME/\${t%.}"; ` +
     `f="$(printf %s ${bf} | base64 -d; printf .)"; f=\${f%.}; ` +
-    'stage=$(mktemp -d ./.websh-place.XXXXXXXX) || exit 1; ' +
-    "trap 'rm -rf -- \"$stage\"' EXIT; " +
+    '[ -f "$t" ] && [ ! -L "$t" ] || exit 1; stage=$(mktemp -d ./.websh-place.XXXXXXXX) || exit 1; ' +
+    "old=$f; trap 'rm -f -- \"$stage/$old\" \"$stage/$f\"; rmdir -- \"$stage\"' EXIT; " +
     'ln -- "$t" "$stage/$f" 2>/dev/null || cp -p -- "$t" "$stage/$f" || exit 1; ' +
     'o=$f; b=${f%.*}; e=${f##*.}; n=0; ' +
-    'while ! ln -- "$stage/$f" .; do ' +
+    'while [ -e "./$f" ] || [ -L "./$f" ] || ! ln -- "$stage/$f" . 2>/dev/null; do ' +
       'if [ ! -e "./$f" ] && [ ! -L "./$f" ]; then ' +
-        'if (set -C; : > "./$f") 2>/dev/null; then ' +
+        'marker="$stage/.missing"; [ "$f" != .missing ] || marker="$stage/.missing2"; if ln -s -- "$marker/$f" . 2>/dev/null || { [ ! -e "./$f" ] && [ ! -L "./$f" ] && (set -C; : > "./$f") 2>/dev/null; }; then ' +
           'mv -f -- "$stage/$f" "./$f" || { rm -- "./$f"; exit 1; }; break; fi; ' +
         '[ -e "./$f" ] || [ -L "./$f" ] || exit 1; fi; ' +
       'old=$f; n=$((n+1)); ' +

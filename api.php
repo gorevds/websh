@@ -29,7 +29,7 @@ $action  = (isset($_GET['action']) && is_string($_GET['action'])) ? $_GET['actio
 // after the cap and the browser falls back to long-poll automatically.
 // A sealed request may carry the stream too (its action is inside the
 // encrypted frame), so it gets the same window.
-if ($action === 'stream' || $action === 'sealed') {
+if ($action === 'stream' || $action === 'sealed' || $action === 'upload_finalize') {
     @set_time_limit(0);
 } else {
     @set_time_limit(55);
@@ -295,7 +295,8 @@ function proxy_pass($url) {
         curl_setopt($ch, CURLOPT_POST, true);
         curl_setopt($ch, CURLOPT_POSTFIELDS, file_get_contents('php://input'));
         $extra[] = 'Content-Type: application/json';
-        $timeout = 30;
+        // Placement can copy the staged file across remote filesystems.
+        $timeout = isset($_GET['action']) && $_GET['action'] === 'upload_finalize' ? 0 : 30;
     } elseif ($method === 'DELETE') {
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'DELETE');
         $timeout = 10;

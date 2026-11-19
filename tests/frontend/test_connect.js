@@ -6637,8 +6637,15 @@ test('makeUploadMvCmd builds the collision counter from the original name', asyn
   const env = await mkEnv([{action: 'config', response: {restrict_hosts: false, connections: []}}]);
   const win = env.win;
   const cmd = win.makeUploadMvCmd('report(final)', '.websh-tmp-x');
-  ok(cmd.indexOf('o="$f"') !== -1, 'uses original-name loop; got ' + cmd);
-  ok(cmd.indexOf('${f%(*)}') === -1, 'no fragile suffix-strip; got ' + cmd);
+  const home = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'websh-collision-'));
+  try {
+    fs.writeFileSync(path.join(home,'.websh-tmp-x'),'new');
+    for (const n of ['report(final)','report(final)(1)']) fs.writeFileSync(path.join(home,n),'old');
+    require('node:child_process').execFileSync('sh',['-c',cmd],{cwd:home,env:{...process.env,HOME:home},stdio:'pipe'});
+    ok(fs.readFileSync(path.join(home,'report(final)(2)'),'utf8') === 'new', 'next suffix preserves original parentheses');
+    ok(['report(final)','report(final)(1)'].every(n => fs.readFileSync(path.join(home,n),'utf8') === 'old'),
+       'existing files retain original content');
+  } finally { fs.rmSync(home,{recursive:true,force:true}); }
   cleanup(env);
 });
 

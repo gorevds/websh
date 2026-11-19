@@ -3767,16 +3767,16 @@ class SSHSession(object):
             _sh_b64('t', b_tmp) + '; ' + _sh_b64('f', b_final) + '; ' +
             cwd_expr +
             '[ -d "$cwd" ] || exit 3; cd -- "$cwd" || exit 4; '
-            't="$HOME/$t"; stage=$(mktemp -d ./.websh-place.XXXXXXXX) || exit 5; '
-            "trap 'rm -rf -- \"$stage\"' EXIT; "
+            't="$HOME/$t"; [ -f "$t" ] && [ ! -L "$t" ] || exit 5; stage=$(mktemp -d ./.websh-place.XXXXXXXX) || exit 5; '
+            "old=$f; trap 'rm -f -- \"$stage/$old\" \"$stage/$f\"; rmdir -- \"$stage\"' EXIT; "
             'ln -- "$t" "$stage/$f" 2>/dev/null || cp -p -- "$t" "$stage/$f" || exit 5; '
             'o=$f; b=${f%.*}; e=${f##*.}; n=0; '
-            'while ! ln -- "$stage/$f" .; do '
+            'while [ -e "./$f" ] || [ -L "./$f" ] || ! ln -- "$stage/$f" . 2>/dev/null; do '
               # Some destination filesystems support only ordinary files.
               # Reserve a regular entry with exclusive creation and rename
               # our same-filesystem staging file over our own reservation.
               'if [ ! -e "./$f" ] && [ ! -L "./$f" ]; then '
-                'if (set -C; : > "./$f") 2>/dev/null; then '
+                'marker="$stage/.missing"; [ "$f" != .missing ] || marker="$stage/.missing2"; if ln -s -- "$marker/$f" . 2>/dev/null || { [ ! -e "./$f" ] && [ ! -L "./$f" ] && (set -C; : > "./$f") 2>/dev/null; }; then '
                   'mv -f -- "$stage/$f" "./$f" || { rm -- "./$f"; exit 5; }; break; fi; '
                 '[ -e "./$f" ] || [ -L "./$f" ] || exit 5; fi; '
               'old=$f; n=$((n+1)); '
@@ -3784,7 +3784,7 @@ class SSHSession(object):
               'mv -- "$stage/$old" "$stage/$f" || exit 5; '
             'done; rm -- "$t" || exit 5; printf %s "$cwd/$f"'
         )
-        proc, err = self._mux_run(remote_cmd, 15, "finalize timeout")
+        proc, err = self._mux_run(remote_cmd, UPLOAD_TIMEOUT, "finalize timeout")
         if err:
             return False, err
         if proc.returncode == 3:
@@ -3799,7 +3799,7 @@ class SSHSession(object):
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", "replace").strip()[:300]
             return False, "finalize exit %d: %s" % (proc.returncode, err)
-        return True, proc.stdout.decode("utf-8", "replace").strip()
+        return True, proc.stdout.decode("utf-8", "replace")
 
     def remove_remote_tmp(self, rel_path):
         """Best-effort delete $HOME/<rel_path> over the ControlMaster
@@ -4097,12 +4097,16 @@ class SSHSession(object):
                 'python3 -c \'import os,sys; os.rename(*sys.argv[1:])\' "$S" "./$N" && exit 0; '
               'fi; rmdir -- "./$N"; exit 5; '
             'else '
-              # Passing "." as the destination forces ln to reserve "$N"
-              # itself, even if it already names a directory. The marker
-              # points to itself and cannot redirect mv into another path.
-              'ln -s -- "./$N" . 2>/dev/null || { '
-                '[ -e "./$N" ] || [ -L "./$N" ] || exit 5; exit 4; }; '
-              'mv -f -- "$S" "./$N" || { rm -- "./$N"; exit 5; }; '
+              # A symlink to a missing entry in our private empty directory
+              # reserves the name even on filesystems without hardlinks.
+              # Its target gives ENOENT on BusyBox too (a self-link gives
+              # ELOOP, which BusyBox mv treats as a fatal stat failure).
+              'marker=$(mktemp -d ./.websh-rename.XXXXXXXX) || exit 5; '
+              'if ln -s -- "$marker/$N" . 2>/dev/null || '
+                  '{ [ ! -e "./$N" ] && [ ! -L "./$N" ] && (set -C; : > "./$N") 2>/dev/null; }; then '
+                'mv -f -- "$S" "./$N"; rc=$?; [ "$rc" = 0 ] || rm -- "./$N"; '
+                'rmdir -- "$marker"; [ "$rc" = 0 ] || exit 5; '
+              'else rmdir -- "$marker"; [ -e "./$N" ] || [ -L "./$N" ] || exit 5; exit 4; fi; '
             'fi'
         )
         proc, err = self._mux_run(remote_cmd, 10, "rename timeout")
