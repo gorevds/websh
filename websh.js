@@ -7695,22 +7695,24 @@ function safeShellName(name) { return btoa(unescape(encodeURIComponent(name))); 
 function makeUploadMvCmd(finalName, tmpName) {
   let bf = safeShellName(finalName);
   let bt = safeShellName(tmpName);
-  return `t="$HOME/$(echo ${bt} | base64 -d)"; ` +
-    `f="$(echo ${bf} | base64 -d)"; ` +
-    'b="${f%.*}"; e="${f##*.}"; ' +
-    'if [ "$b.$e" = "$f" ]; then ' +
-      'n=1; while [ -e "$f" ]; do f="$b($n).$e"; n=$((n+1)); done; ' +
-    'else ' +
-      // Build name(1), name(2), ... from the ORIGINAL name. The old
-      // ${f%(*)} stripped the shortest "(...)" suffix, mangling real names
-      // with parentheses (report(final) -> report(1)). Mirrors the
-      // server-side finalize_upload fix.
-      'o="$f"; n=1; while [ -e "$f" ]; do f="$o($n)"; n=$((n+1)); done; ' +
-    'fi; ' +
-    // `--` plus `./` keep mv from parsing the destination as a flag if
-    // the user uploaded a file whose name starts with `-`. Mirrors the
-    // server-side finalize_upload path.
-    'mv -- "$t" "./$f"\n';
+  // Use a subshell for the EXIT trap. Keep the temporary upload until the
+  // destination has acquired its own link, also across filesystems.
+  return "( " +
+    `t="$(printf %s ${bt} | base64 -d; printf .)"; t="$HOME/\${t%.}"; ` +
+    `f="$(printf %s ${bf} | base64 -d; printf .)"; f=\${f%.}; ` +
+    'stage=$(mktemp -d ./.websh-place.XXXXXXXX) || exit 1; ' +
+    "trap 'rm -rf -- \"$stage\"' EXIT; " +
+    'ln -- "$t" "$stage/$f" 2>/dev/null || cp -p -- "$t" "$stage/$f" || exit 1; ' +
+    'o=$f; b=${f%.*}; e=${f##*.}; n=0; ' +
+    'while ! ln -- "$stage/$f" .; do ' +
+      'if [ ! -e "./$f" ] && [ ! -L "./$f" ]; then ' +
+        'if (set -C; : > "./$f") 2>/dev/null; then ' +
+          'mv -f -- "$stage/$f" "./$f" || { rm -- "./$f"; exit 1; }; break; fi; ' +
+        '[ -e "./$f" ] || [ -L "./$f" ] || exit 1; fi; ' +
+      'old=$f; n=$((n+1)); ' +
+      'if [ "$b.$e" = "$o" ]; then f="$b($n).$e"; else f="$o($n)"; fi; ' +
+      'mv -- "$stage/$old" "$stage/$f" || exit 1; ' +
+    'done; rm -- "$t" )\n';
 }
 
 // After bytes have landed at $HOME/<tmp>, move them into the user's

@@ -245,7 +245,9 @@ the size the server reports, and remembers that for the browser for
 
 ### POST /api/upload_finalize
 Body: `session_id`, `tmp`, `final`, optional `dir`. Moves `$HOME/<tmp>`
-to its destination with collision auto-increment (`a.txt` → `a(1).txt`).
+to its destination with collision auto-increment (`a.txt` → `a(1).txt`). A hard link publishes the complete
+file under an unused name. Existing files, directories and dangling
+symlinks occupy their names. A failed placement retains the staged upload.
 
 `dir` is an absolute remote path — the directory the client wants the
 file in, normally the one its file browser is showing. Same validation

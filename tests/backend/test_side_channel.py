@@ -3023,6 +3023,49 @@ class TestSideChannelSnippetsExecuted(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(dest)), ["a(1).txt", "a.txt"], sh)
             shutil.rmtree(dest)
 
+    def test_upload_keeps_dangling_link(self):
+        link = os.path.join(self.tmp, "report.txt")
+        os.symlink("missing", link)
+        self._touch("stage")
+        ok, result = self._finalize_in("sh", self.tmp, "stage", "report.txt")
+        self.assertTrue(ok, result)
+        self.assertTrue(os.path.islink(link), "the pre-existing link must survive")
+        self.assertEqual(result, os.path.join(self.tmp, "report(1).txt"))
+
+    def test_concurrent_uploads_keep_both_sets_of_bytes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+
+        root = Path(self.tmp)
+        dest = root / "dest"
+        dest.mkdir()
+        for name in ("one", "two"):
+            (root / name).write_text(name)
+        # Synchronize legacy check-then-move writers at their final move.
+        # A writer that has reserved the destination can proceed on timeout.
+        mv = root / "mv"
+        mv.write_text("""#!/bin/sh
+touch "$HOME/arrived.$$"
+for i in $(seq 1 100); do
+    test "$(ls "$HOME"/arrived.* | wc -l)" -ge 2 && break
+    sleep .01
+done
+exec %s "$@"
+""" % shlex.quote(shutil.which("mv")))
+        mv.chmod(0o700)
+        start = threading.Barrier(2)
+        def upload(name):
+            session = self._session("sh")
+            start.wait(5)
+            return session.finalize_upload(name, "report.txt", str(dest))
+        with unittest.mock.patch.dict(os.environ, HOME=self.tmp,
+                                      PATH=self.tmp + os.pathsep + os.environ["PATH"]):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                replies = list(pool.map(upload, ("one", "two")))
+        self.assertTrue(all(ok for ok, _ in replies), replies)
+        self.assertEqual({p.name for p in dest.iterdir()}, {"report.txt", "report(1).txt"})
+        self.assertEqual([Path(path).read_text() for _, path in replies], ["one", "two"])
+
     def test_finalize_into_a_missing_directory_says_why(self):
         for sh in self.SHELLS:
             self._touch(".websh-tmp-3")

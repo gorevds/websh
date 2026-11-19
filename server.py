@@ -3731,40 +3731,30 @@ class SSHSession(object):
                         ' "#{pane_current_path}" 2>/dev/null); '
                         '[ -n "$cwd" ] || cwd="$HOME"; ')
 
-        # One ssh roundtrip via ControlMaster:
-        #   1. resolve the destination directory (named, or the pane's)
-        #   2. fall back to $HOME if tmux didn't tell us
-        #   3. cd there
-        #   4. find a non-colliding final name with the same ext-aware
-        #      auto-increment logic the client used to ship inline
-        #   5. mv -- "$HOME/$t" "./$f" (—— and ./ keep the destination
-        #      from being parsed as an option even if $f starts with -)
-        #   6. echo the resolved absolute path so the API caller can
-        #      surface it to the user
+        # Prepare the file on the destination filesystem. Linking into "."
+        # publishes the staging file's basename with one no-replace syscall,
+        # including when the destination exists as a directory or dangling
+        # symlink. The original is kept until publication succeeds.
         remote_cmd = (
-            _sh_b64('t', b_tmp) + '; ' +
-            _sh_b64('f', b_final) + '; ' +
+            _sh_b64('t', b_tmp) + '; ' + _sh_b64('f', b_final) + '; ' +
             cwd_expr +
-            # Distinct exit codes, because the shells disagree about the
-            # wording: dash's cd says "can't cd to /x" with no errno at
-            # all, where bash says "No such file or directory". Deciding
-            # here keeps the reason (and its HTTP status) the same on
-            # every remote.
-            '[ -d "$cwd" ] || exit 3; '
-            'cd -- "$cwd" || exit 4; '
-            'b="${f%.*}"; e="${f##*.}"; '
-            'if [ "$b.$e" = "$f" ]; then '
-                'n=1; while [ -e "$f" ]; do f="$b($n).$e"; n=$((n+1)); done; '
-            'else '
-                # Build name(1), name(2), ... from the ORIGINAL name each
-                # iteration. The old `${f%(*)}` stripped the shortest "(...)"
-                # suffix, which mangled real names containing parentheses
-                # (e.g. "report(final)" -> "report(1)" instead of
-                # "report(final)(1)"). Keeping the base in $o avoids both the
-                # mangling and the name(1)(2)(3) accumulation.
-                'o="$f"; n=1; while [ -e "$f" ]; do f="$o($n)"; n=$((n+1)); done; '
-            'fi; '
-            'mv -- "$HOME/$t" "./$f" || exit 5; printf %s "$cwd/$f"'
+            '[ -d "$cwd" ] || exit 3; cd -- "$cwd" || exit 4; '
+            't="$HOME/$t"; stage=$(mktemp -d ./.websh-place.XXXXXXXX) || exit 5; '
+            "trap 'rm -rf -- \"$stage\"' EXIT; "
+            'ln -- "$t" "$stage/$f" 2>/dev/null || cp -p -- "$t" "$stage/$f" || exit 5; '
+            'o=$f; b=${f%.*}; e=${f##*.}; n=0; '
+            'while ! ln -- "$stage/$f" .; do '
+              # Some destination filesystems support only ordinary files.
+              # Reserve a regular entry with exclusive creation and rename
+              # our same-filesystem staging file over our own reservation.
+              'if [ ! -e "./$f" ] && [ ! -L "./$f" ]; then '
+                'if (set -C; : > "./$f") 2>/dev/null; then '
+                  'mv -f -- "$stage/$f" "./$f" || { rm -- "./$f"; exit 5; }; break; fi; '
+                '[ -e "./$f" ] || [ -L "./$f" ] || exit 5; fi; '
+              'old=$f; n=$((n+1)); '
+              'if [ "$b.$e" = "$o" ]; then f="$b($n).$e"; else f="$o($n)"; fi; '
+              'mv -- "$stage/$old" "$stage/$f" || exit 5; '
+            'done; rm -- "$t" || exit 5; printf %s "$cwd/$f"'
         )
         proc, err = self._mux_run(remote_cmd, 15, "finalize timeout")
         if err:
@@ -4066,7 +4056,26 @@ class SSHSession(object):
             'D=${S%/*}; [ -n "$D" ] || D=/; '
             'if [ ! -e "$S" ] && [ ! -L "$S" ]; then exit 3; fi; '
             'if [ -e "$D/$N" ] || [ -L "$D/$N" ]; then exit 4; fi; '
-            'mv -- "$S" "$D/$N" || exit 5'
+            'cd -- "$D" || exit 5; '
+            'if [ -d "$S" ] && [ ! -L "$S" ]; then '
+              # Reserve this exact directory entry. GNU and BusyBox mv -T
+              # replace an empty directory. BSD's rename(2) does the same.
+              'mkdir -- "./$N" 2>/dev/null || { '
+                '[ -e "./$N" ] || [ -L "./$N" ] || exit 5; exit 4; }; '
+              'if mv -T -- "$S" "./$N" 2>/dev/null; then exit 0; fi; '
+              'if command -v perl >/dev/null 2>&1; then '
+                'perl -e \'rename($ARGV[0], $ARGV[1]) or die "$!\\n"\' -- "$S" "./$N" && exit 0; '
+              'elif command -v python3 >/dev/null 2>&1; then '
+                'python3 -c \'import os,sys; os.rename(*sys.argv[1:])\' "$S" "./$N" && exit 0; '
+              'fi; rmdir -- "./$N"; exit 5; '
+            'else '
+              # Passing "." as the destination forces ln to reserve "$N"
+              # itself, even if it already names a directory. The marker
+              # points to itself and cannot redirect mv into another path.
+              'ln -s -- "./$N" . 2>/dev/null || { '
+                '[ -e "./$N" ] || [ -L "./$N" ] || exit 5; exit 4; }; '
+              'mv -f -- "$S" "./$N" || { rm -- "./$N"; exit 5; }; '
+            'fi'
         )
         proc, err = self._mux_run(remote_cmd, 10, "rename timeout")
         if err:
