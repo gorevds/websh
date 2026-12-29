@@ -146,9 +146,11 @@ the PTY resends the same batch first: a 503 with `code: busy` or
 `code: restarting` (also the exact legacy `error: busy` reply), or a
 429 with `code: rate_limited`. A generic 502, 503 or 429 and a network
 error are not retried: the write may have landed, and a doubled key is
-worse than a lost one. `404` means the session is gone: the pane reconnects,
-and for a persistent pane the batch is held for the re-attach (see
-`docs/persistent-sessions.md`, "Coming back after an absence").
+worse than a lost one. A `404` can trigger automatic recovery. Persistent
+panes hold the batch for the re-attach and request a tmux identity
+check before writing. A confirmed remote exit or closing the pane
+invalidates both queued keys and late input replies. See
+[`persistent-sessions.md`](persistent-sessions.md#coming-back-after-an-absence).
 
 In sealed mode, when a held command prefix expires, all keys queued
 behind it are dropped together. Sending only the fresh suffix could
@@ -279,31 +281,23 @@ ACK from the client, which is overkill — the practical result is
 
 ## Disconnect idempotency
 
-SSE delivers the session-end signal as up to three frames:
-`{data, alive:false}` (last shell output), `{data:"tail", alive:false}`
-(any bytes added between the previous read and the close), and
-`event:end{alive:false}`. The browser's `EventSource` may dispatch
-all three before our `close()` takes effect — the spec lets the
-implementation queue events that arrive over the wire ahead of
-close. Each frame would otherwise re-run the disconnect path:
-banner, `showReconnectBar`, `saveSessions`, all duplicated.
+The empty SSE primer only proves that the body reached the page.
+Even if the SSH process has already ended, it carries `alive:true`
+and `auth_failed:false`. The client closes its reader on either
+terminal flag, so the server samples the output state before each
+read. Only a reader that started after the PTY drain can report a
+terminal state. A concurrent final append reaches the page on this
+read or the next.
 
-`handleOutputPayload` enforces idempotency by structure:
+After draining the PTY, the server restores the normal screen, shows
+the cursor and resets text attributes. A full terminal reset (RIS)
+would erase the final output. Restoring a saved cursor at this point
+could place the disconnect notice over the last command's output.
 
-```js
-if (r.error) { if (!p.sid) return true; ...handle... }
-p.connecting = false;
-if (r.data) { ...always render... }
-if (!p.sid) return true;       // guard for terminal-state branches
-if (r.auth_failed) { ...handle..., p.sid = null }
-if (r.alive === false) { ...handle..., p.sid = null }
-```
-
-The guard sits **after** the `r.data` handler, not before — a
-tail-drain frame still has bytes that need to land in the terminal,
-even if we already wrote the closed-banner. The terminal-state
-branches all null `p.sid` on the first call, so subsequent frames
-hit the guard and exit cleanly.
+The last data frame can report session end, followed by `event:end`.
+`handleOutputPayload` renders the data before handling the terminal
+flags. It clears the session id so a late frame from the same stream
+cannot show a second disconnect banner or end the next connection.
 
 ## At most one `/api/stream` per session (the newest wins, not too often)
 

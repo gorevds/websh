@@ -1,4 +1,5 @@
 """Readiness for descriptors above the traditional select() ceiling."""
+import errno
 import fcntl
 import os
 import resource
@@ -33,10 +34,12 @@ class TestHighDescriptor(unittest.TestCase):
             with self.subTest(drain=drain):
                 read_fd, write_fd = os.pipe()
                 high = fcntl.fcntl(read_fd, fcntl.F_DUPFD, 1024)
-                self.addCleanup(os.close, high)
                 os.close(read_fd)
                 session = server.SSHSession.__new__(server.SSHSession)
                 session.master_fd = high
+                # The reader owns this descriptor. Only clean up if the
+                # test fails before it can drain and release the pipe.
+                self.addCleanup(lambda s=session: s.master_fd >= 0 and os.close(s.master_fd))
                 with patch.object(server, 'PASSWORD_PROMPT_QUIET_SECONDS', 0):
                     self.assertFalse(session._more_output_soon())
                 os.write(write_fd, b'fixture output')
@@ -55,3 +58,7 @@ class TestHighDescriptor(unittest.TestCase):
                 session._reap_child = lambda: None
                 session._read_loop()
                 self.assertIn(b'fixture output', session.output_buf)
+                self.assertEqual(session.master_fd, -1)
+                with self.assertRaises(OSError) as exc:
+                    os.fstat(high)
+                self.assertEqual(exc.exception.errno, errno.EBADF)

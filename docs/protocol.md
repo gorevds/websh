@@ -62,6 +62,11 @@ non-persistent sessions. Errors: `429` rate limit / session caps,
 `403` deny-list or user-list rejection, `404` unknown named
 connection / saved entry, `400` validation, `500` spawn failure.
 
+A persistent connection also returns `tmux_attach`, an opaque marker
+for this attachment (32 lowercase hex digits). Keep it in memory only.
+The marker has no authorization role. The session id and any configured
+identity checks are still required.
+
 Servers advertising `host_key_pin: true` in config support a separate
 `POST /api/connect_pinned` with the same connect fields and a required
 `host_key_pin` string. Send an empty string for first use, or the confirmed
@@ -85,6 +90,16 @@ Body: `session_id`, `data` (UTF-8 keystrokes). Reply:
 the end of the session's output so far: a client still behind it a
 couple of seconds later knows its output channel is not delivering and
 restarts it (see `docs/sse-transport.md`, "Silent connection death").
+
+For input held across an automatic persistent reconnect, include
+`resume_tmux` with the previous connection's `tmux_attach`. Before
+writing, the server checks the two attachments and the current pane
+through the SSH side channel. A failed check returns HTTP 409 with
+`ok: false` and `code: "tmux_changed"`. No bytes went to the PTY.
+The side-channel rate limit applies. Omit the field for regular input.
+If both connections lack the extension, an older server still uses
+the original 404 recovery flow. If only one supports it, discard held
+keys and warn the user.
 
 A partial or stalled PTY write returns HTTP 409 with `code: "input_incomplete"`,
 `ok: false`, `written` (accepted UTF-8 bytes) and `total` (requested bytes).
@@ -138,6 +153,10 @@ comment for proxies plus a named `event: ping` the client can see),
 and a final
 `event: end` + `data: {"alive": false, ...}`. Note the events are
 named — a bare `EventSource.onmessage` consumer sees nothing.
+
+The empty primer always has `alive: true` and `auth_failed: false`.
+Even on reattachment after exit, the server sends all remaining
+retained output before or with the first terminal flag.
 
 #### Output cursor (lossless reconnect)
 Both endpoints accept `&since=<n>`: the absolute byte offset of the

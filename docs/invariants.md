@@ -687,3 +687,26 @@ Unit tests passed while four input races were live; `tests/e2e/run.mjs
 days - one test needed the developer's `TERM` - and nobody looked,
 because the local run passed. `scripts/check.sh` now runs the backend
 without a terminal, as a runner does; after a push, read the result.
+
+## Shell exit and reconnect
+
+**I7. Confirmed shell exit discards all pending typing.** A delayed 404 for
+an old input batch cannot put it back into a new shell after Reconnect.
+A tmux slot can be reused by an entirely different shell. On servers
+supporting session identification, held input after a transport loss
+requires confirmation of the original tmux session and pane. A failed
+check drops the held prefix and its queued suffix together. Removing a
+pane also cancels its right to reconnect. A delayed input or keepalive
+404 once reopened SSH immediately after Terminate. Guarded by frontend
+`test_session_exit.js` and browser `tmuxresume`, which checks execution
+in a surviving shell and in a new shell in the same slot.
+
+**S5. Exited PTYs leave the active limits while retaining output.**
+An exited process releases its PTY descriptor and its foreground or
+background and per-IP capacity. A reconnecting SSE reader can still
+recover the retained output exactly once from its cursor. The first
+terminal flag must follow or accompany the final bytes, since clients
+can close the stream immediately upon seeing the flag. Restore the normal
+screen without clearing the last line. A full terminal reset (RIS) erased
+output even after it reached xterm. Guarded by backend `TestSessionExit`
+and browser `exittail` for both normal and alternate screen exits.

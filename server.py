@@ -414,8 +414,11 @@ OUTPUT_BUF_KEEP = 524288      # keep last 512 KB on truncation
 # server had already "written" into a socket that never delivered them.
 OUTPUT_REPLAY_BYTES = max(4096, _int_env("OUTPUT_REPLAY_BYTES", str(512 * 1024)))
 
-# Terminal reset sequence: exit alt screen, show cursor, reset attrs, full reset
-TERM_RESET = b"\x1b[?1049l\x1b[?25h\x1b[0m\x1bc"
+# Restore the normal buffer, show the cursor and reset text attributes.
+# RIS would erase the final output. Use 1047l here because 1049l can
+# restore an old saved cursor even on a normal screen, making the
+# disconnect notice overwrite text printed after leaving an application.
+TERM_RESET = b"\x1b[?1047l\x1b[?25h\x1b[0m"
 
 # Password prompt patterns (lowercase, checked against lowered PTY output)
 PASSWORD_PROMPTS = ("password:", "password for", "passcode:", "passphrase")
@@ -550,7 +553,7 @@ TMUX_IDLE_TTL = max(0, _int_env("WEBSH_TMUX_IDLE_TTL", "259200"))
 
 def _build_remote_command(slot_id, tmux_cmd, ttl_seconds,
                           tmux_options=None,
-                          poll_seconds=WATCHDOG_POLL_SECONDS):
+                          poll_seconds=WATCHDOG_POLL_SECONDS, tmux_attach=None):
     """Shell command sent via ssh to create-or-attach the websh-<slot>
     tmux session on the target.
 
@@ -604,6 +607,18 @@ def _build_remote_command(slot_id, tmux_cmd, ttl_seconds,
     attach = (tmux_cmd + " start-server" + pre + " \\; new-session -A -D -s " + tname
               + ' -- "$SHELL" -l \\; set -g mouse on'
               + ' \\; set -g status off')
+    if tmux_attach:
+        # Keep only the last two attaches in this exact session. Each
+        # records the login process as well as the active pane. An old
+        # slot name alone proves nothing after new-session -A creates a
+        # replacement, even if a new tmux server reuses $0 and %0.
+        # The value comes from uuid4 here on the server, never the wire.
+        if not re.fullmatch(r"[0-9a-f]{32}", tmux_attach):
+            raise ValueError("invalid tmux attachment marker")
+        target = " \\; set -qF -t =" + tname + ": "
+        attach += (target + "@websh_previous '#{@websh_current}'"
+                   + target + "@websh_current '" + tmux_attach
+                   + " #{session_id} #{pane_id} #{pane_pid}'")
     if ttl_seconds <= 0:
         return "exec " + attach
 
@@ -1298,6 +1313,13 @@ def _forgive_scan_for_ip(ip):
         _scan_pattern.pop(ip, None)
 
 
+def _holds_slot(session):
+    # A failed write can clear alive before the reader drains the PTY.
+    # Count the slot through child reap and fd release, and always count
+    # a placeholder for a concurrent connect.
+    return not isinstance(getattr(session, "_finished_at", None), (int, float))
+
+
 def _per_ip_session_count(ip):
     """Count active sessions opened from `ip`. Caller MUST hold sessions_lock.
 
@@ -1312,7 +1334,7 @@ def _per_ip_session_count(ip):
     if not ip:
         return 0
     return sum(1 for s in sessions.values()
-               if getattr(s, "client_ip", None) == ip)
+               if getattr(s, "client_ip", None) == ip and _holds_slot(s))
 
 
 class _SessionPlaceholder(object):
@@ -2351,6 +2373,7 @@ class SSHSession(object):
     _lat = None
     _lat_wait = 0.0
     _input_lock = None
+    _finished_at = None
 
     def __init__(self, session_id, host, port, username, password, cols, rows,
                  key=None, ssh_options=None, is_background=False,
@@ -2436,6 +2459,7 @@ class SSHSession(object):
                 session_id, ", ".join(sorted(_ssh_opts_dropped))))
         self.persistent = bool(persistent and slot_id)
         self.slot_id = slot_id if self.persistent else None
+        self.tmux_attach = uuid.uuid4().hex if self.persistent else None
         self.tmux_cmd = tmux_cmd if _TMUX_CMD_RE.match(tmux_cmd or "") else "tmux"
         self._tmux_options = list(tmux_options or ())
 
@@ -2488,6 +2512,9 @@ class SSHSession(object):
             self.close()
             raise
 
+        # Input can fail before the reader finishes draining the PTY.
+        # Only the reader can publish the final output state.
+        self._output_pending = True
         self._reader = Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -2626,7 +2653,8 @@ class SSHSession(object):
             # slot_id + tmux_cmd are validated so no escaping needed.
             ssh_cmd.append(_build_remote_command(
                 self.slot_id, self.tmux_cmd, TMUX_IDLE_TTL,
-                tmux_options=self._tmux_options))
+                tmux_options=self._tmux_options,
+                tmux_attach=getattr(self, "tmux_attach", None)))
         return ssh_cmd
 
     def _spawn(self, host, port, username, cols, rows):
@@ -2777,6 +2805,7 @@ class SSHSession(object):
         # constructed the session via __new__ without spawning ssh).
         if self.master_fd < 0:
             self.alive = False
+            self._output_pending = False
             self._signal()
             return
         try:
@@ -2963,7 +2992,13 @@ class SSHSession(object):
             with self.buf_lock:
                 self._append_output_locked(TERM_RESET)
 
+            # Keep the replay log addressable, but release resources and
+            # capacity before a terminal response can reach the browser.
+            self._release_pty()
+            self._release_files()
+            self._finished_at = time.time()
             self.alive = False
+            self._output_pending = False
             # Wake any consumer parked in wait_for_data so it observes
             # alive=False without waiting up to KEEPALIVE_INTERVAL.
             self._signal()
@@ -3431,7 +3466,8 @@ class SSHSession(object):
     def resize(self, cols, rows):
         self.last_activity = time.time()
         self._record("r", "%dx%d" % (cols, rows))
-        self._set_winsize(cols, rows)
+        with self._input_mutex():
+            self._set_winsize(cols, rows)
 
     # ── Persistent tmux (terminate / capture / push options) ────────
 
@@ -3580,6 +3616,31 @@ class SSHSession(object):
                       % MAX_TMUX_CAPTURE_BYTES).encode("utf-8")
             data = marker + data[-MAX_TMUX_CAPTURE_BYTES:]
         return data, None
+
+    def resumed_tmux(self, previous):
+        """Verify where keys held across a lost SSH session would go."""
+        if (not self.alive or not self.persistent or not self.slot_id
+                or not self.tmux_attach or not self._mux_ready()
+                or not isinstance(previous, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", previous)):
+            return False
+        # One read over the authenticated side channel, never a probe
+        # typed into the shell or the foreground program. '=name:' gives
+        # display-message the active pane of this exact session.
+        fmt = ("#{@websh_previous} #{@websh_current} "
+               "#{session_id} #{pane_id} #{pane_pid} #{pane_dead}")
+        query = (self.tmux_cmd + " display-message -p -t " +
+                 shlex.quote("=websh-" + self.slot_id + ":") + " " + shlex.quote(fmt))
+        proc, err = self._mux_run(query, 4, "tmux identity lookup timeout")
+        if err or proc.returncode:
+            return False
+        fields = proc.stdout.decode("ascii", "replace").split()
+        if len(fields) != 12 or fields[-1] != "0":
+            return False
+        identity = fields[8:11]
+        return (self.alive and fields[:4] == [previous] + identity
+                and fields[4:8] == [self.tmux_attach] + identity
+                and bool(re.fullmatch(r"\$[0-9]+ %[0-9]+ [1-9][0-9]*", " ".join(identity))))
 
     def reset_mouse_reporting(self, *, stale_only=False):
         """Recover a pane left in application mouse mode.
@@ -4388,6 +4449,19 @@ class SSHSession(object):
         # `if not session.alive: break` path. Setting an Event whose
         # listener has already exited is a harmless no-op.
         self._signal()
+        self._release_pty()
+        # SIGTERM, wait briefly, SIGKILL if still alive, then reap — shared
+        # with _read_loop's finally via _reap_child so only one thread ever
+        # issues the kill sequence (avoids a SIGKILL landing on a recycled
+        # pid if both ran concurrently).
+        self._reap_child()
+        directory = getattr(self, "_host_key_dir", None)
+        if directory is not None:
+            directory.cleanup()
+            self._host_key_dir = None
+        self._release_files()
+
+    def _release_pty(self):
         with self._input_mutex():
             if self.master_fd >= 0:
                 fd = self.master_fd
@@ -4402,38 +4476,28 @@ class SSHSession(object):
                     # Double-close is possible under disconnect/cleanup
                     # races; the fd is gone either way.
                     pass
-        # SIGTERM, wait briefly, SIGKILL if still alive, then reap — shared
-        # with _read_loop's finally via _reap_child so only one thread ever
-        # issues the kill sequence (avoids a SIGKILL landing on a recycled
-        # pid if both ran concurrently).
-        self._reap_child()
-        directory = getattr(self, "_host_key_dir", None)
-        if directory is not None:
-            directory.cleanup()
-            self._host_key_dir = None
-        if self._key_file:
-            try:
-                os.unlink(self._key_file)
-            except Exception:
-                pass
-            self._key_file = None
-        if self._control_path:
-            # The master ssh owns the socket and cleans it up on exit,
-            # but if it died ungracefully (SIGKILL) the stale node
-            # remains. Unlink defensively.
-            try:
-                os.unlink(self._control_path)
-            except OSError:
-                pass
-            self._control_path = None
-        # No pipe fds to clean up — the cross-thread wake signal is a
-        # threading.Event, which has no fd, no kernel resource, and no
-        # teardown ordering hazard. The previous implementation needed
-        # weakref.finalize here to defeat an fd-reuse race; switching to
-        # Event removed both the race and the cleanup.
+
+    def _release_files(self):
+        # Both the reader and close() may get here. Detach filenames
+        # only once. The host-key directory remains available to
+        # host_key_offer() on early exits until close() runs.
+        with self._input_mutex():
+            self._password = None
+            self._pw_buf = b""
+            key = getattr(self, "_key_file", None)
+            control = getattr(self, "_control_path", None)
+            self._key_file = self._control_path = None
+        for path in (key, control):
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
     def is_expired(self):
-        return time.time() - self.last_activity > SESSION_TIMEOUT
+        # Repeated downloads of the final bytes cannot extend retention.
+        since = self._finished_at if self._finished_at is not None else self.last_activity
+        return time.time() - since > SESSION_TIMEOUT
 
 
 def cleanup():
@@ -4802,6 +4866,16 @@ class _SealedWriter:
 
 
 # ─── HTTP handler ────────────────────────────────────────────────────
+
+def _output_state(session):
+    # Sample BEFORE reading. If ssh exits between this check and the
+    # read, we may need one more read, but never declare the output
+    # finished while a final append is still possible. auth_failed also
+    # ends the browser's loop, even when alive is true.
+    if getattr(session, "_output_pending", False) is True:
+        return True, False
+    return session.alive, session.auth_failed
+
 
 class Handler(BaseHTTPRequestHandler):
 
@@ -5965,7 +6039,8 @@ class Handler(BaseHTTPRequestHandler):
                                429)
                     return
             if is_bg:
-                count = sum(1 for s in sessions.values() if s.is_background)
+                count = sum(1 for s in sessions.values()
+                            if s.is_background and _holds_slot(s))
                 if count >= MAX_BG_SESSIONS:
                     _access_log_emit("connect", ip,
                                      result="session_cap_global",
@@ -5976,7 +6051,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
             else:
                 count = sum(1 for s in sessions.values()
-                            if not s.is_background)
+                            if not s.is_background and _holds_slot(s))
                 if count >= MAX_SESSIONS:
                     _access_log_emit("connect", ip,
                                      result="session_cap_global",
@@ -5985,11 +6060,24 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "too many active sessions",
                                 "code": "session_cap_global"}, 429)
                     return
+            # Bound dead replay logs even under rapid connect/exit churn.
+            # Keep up to a full pool of finished sessions in addition to
+            # active slots. Prefer the most recent exits. Like cleanup(),
+            # close evicted objects outside the registry lock.
+            finished = [(s._finished_at, key) for key, s in sessions.items()
+                        if not _holds_slot(s)]
+            limit = max(1, MAX_SESSIONS + MAX_BG_SESSIONS)
+            evicted = [sessions.pop(key) for _, key in sorted(finished)[:-limit]]
             sessions[sid] = _SessionPlaceholder(client_ip=ip,
                                                 is_background=is_bg)
 
         session = None
         try:
+            for old in evicted:
+                try:
+                    old.close()
+                except Exception as e:
+                    _log("WARN", "session {} close failed: {}".format(old.id, e))
             session = SSHSession(
                 session_id=sid,
                 host=host,
@@ -6048,6 +6136,8 @@ class Handler(BaseHTTPRequestHandler):
                 "persistent": persistent,
                 "slot_id": slot_id,
                 "tmux_cmd": session.tmux_cmd,
+                **({"tmux_attach": session.tmux_attach}
+                   if persistent and isinstance(getattr(session, "tmux_attach", None), str) else {}),
                 **({"host_key_policy": session.host_key_policy} if host_key_pin is not None else {})
             })
         except Exception as e:
@@ -6092,6 +6182,13 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, str):
                 self._json({"error": "data must be a string"}, 400)
                 return
+            if "resume_tmux" in body:
+                if self._side_channel_throttled():
+                    return
+                if not session.resumed_tmux(body["resume_tmux"]):
+                    self._json({"ok": False, "code": "tmux_changed",
+                                "error": "could not confirm the previous tmux pane"}, 409)
+                    return
             # Measurement must never fail or hold a keystroke: a session
             # object without the hooks, or any error in them, just goes
             # unmeasured.
@@ -6170,6 +6267,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "server restarting",
                                 "code": "restarting"}, 503)
                     return
+                alive, auth_failed = _output_state(session)
                 extra = {}
                 if cursor is None:
                     data = session.read()
@@ -6185,8 +6283,8 @@ class Handler(BaseHTTPRequestHandler):
                     # (legacy readers; a cursor reader asks again).
                     body = {
                         "data": base64.b64encode(data).decode("ascii"),
-                        "alive": session.alive,
-                        "auth_failed": session.auth_failed,
+                        "alive": alive,
+                        "auth_failed": auth_failed,
                     }
                     body.update(extra)
                     try:
@@ -6196,11 +6294,11 @@ class Handler(BaseHTTPRequestHandler):
                             session.unread(data)
                         raise
                     return
-                if not session.alive:
+                if not alive:
                     if _shutting_down:
                         continue    # answered as 503 at the loop top
                     body = {"data": "", "alive": False,
-                            "auth_failed": session.auth_failed}
+                            "auth_failed": auth_failed}
                     body.update(extra)
                     self._json(body)
                     return
@@ -6215,8 +6313,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        body = {"data": "", "alive": session.alive,
-                "auth_failed": session.auth_failed}
+        body = {"data": "", "alive": alive,
+                "auth_failed": auth_failed}
         if cursor is not None:
             body["cursor"] = cursor
         self._json(body)
@@ -6313,13 +6411,13 @@ class Handler(BaseHTTPRequestHandler):
                     # instead of N full replay windows in one JSON body.
                     # All panes get a share on every reply; their next
                     # cursor resumes anything left in the replay log.
+                    alive, auth_failed = _output_state(session)
                     data, cursor, lost, reset = session.read_since(
                         entry["since"], max_bytes=max(1, 1048576 // len(entries)))
                     # A stopped child may still have more than its
                     # share buffered. Terminal flags end the client's
                     # loop, so defer them until its cursor drains the
                     # final retained bytes (including auth-failure text).
-                    alive, auth_failed = session.alive, session.auth_failed
                     pending = cursor < session._replay_end
                     payload = {"data": base64.b64encode(data).decode("ascii"),
                                "cursor": cursor, "alive": alive or pending,
@@ -6328,7 +6426,7 @@ class Handler(BaseHTTPRequestHandler):
                         payload.update({"lost": lost, "reset": reset})
                     outputs.append({"status": 200, "payload": payload})
                     ready = ready or bool(data) or bool(lost) or reset or \
-                        not session.alive or session.auth_failed
+                        not alive or auth_failed
                 remaining = deadline - time.monotonic()
                 if ready or remaining <= 0:
                     self._json({"outputs": outputs})
@@ -6487,11 +6585,10 @@ class Handler(BaseHTTPRequestHandler):
             # healthy channel delivers it instantly even on a session
             # that has nothing to print yet (idle reconnect, quiet tmux
             # pane, long-running command with no output).
-            primer = {
-                "data": "",
-                "alive": session.alive,
-                "auth_failed": session.auth_failed,
-            }
+            # A primer proves only that the body is flowing. On a
+            # reconnect the process may already be gone, but the client
+            # must read its remaining output before either terminal flag.
+            primer = {"data": "", "alive": True, "auth_failed": False}
             if cursor is not None:
                 primer["cursor"] = cursor
             self.wfile.write(
@@ -6539,6 +6636,7 @@ class Handler(BaseHTTPRequestHandler):
                     # this connection is the stale one. Nothing was read
                     # this round, so nothing is lost.
                     return
+                alive, auth_failed = _output_state(session)
                 extra = {}
                 if cursor is None:
                     data = session.read()
@@ -6551,8 +6649,8 @@ class Handler(BaseHTTPRequestHandler):
                 if data or extra:
                     body = {
                         "data": base64.b64encode(data).decode("ascii"),
-                        "alive": session.alive,
-                        "auth_failed": session.auth_failed,
+                        "alive": alive,
+                        "auth_failed": auth_failed,
                     }
                     head = "event: data\n"
                     if cursor is not None:
@@ -6571,7 +6669,7 @@ class Handler(BaseHTTPRequestHandler):
                     # Loop back to drain any further bytes the PTY
                     # produced while we were writing.
                     continue
-                if not session.alive:
+                if not alive:
                     break
                 # No data and session still alive: send keepalive if
                 # we've been silent for too long, then park on the
