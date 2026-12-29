@@ -16,15 +16,20 @@ run websh on a machine you don't share.
 
 ## SSH host keys
 
-When saving a connection, the browser asks for confirmation of its
-OpenSSH SHA256 host fingerprint. Compare it with an independently
-obtained fingerprint from the server administrator. The browser remembers
-the public key in IndexedDB per host and port within this deployment. A changed key
-opens a new confirmation dialog with both fingerprints. Cancelling ends
-the attempt before SSH authenticates to that host. Subsequent saved-card
-connections and restored saved panes apply the same check. An accepted
-rotation is saved after the new handshaking connection returns. A competing
-decision in another tab closes the stale connection.
+By default the browser automatically trusts the first SSH host key when
+you save a connection or open a saved connection without a stored key.
+**An attacker who intercepts that first connection could impersonate the
+host** ([RFC 4251, section 4.1](https://www.rfc-editor.org/rfc/rfc4251.html#section-4.1)).
+To check the first key yourself, enable **Options → Network → Confirm first
+SSH host key** before connecting. Compare the SHA256 fingerprint with one
+obtained independently from the server administrator.
+
+The browser retries with the exact key offered and stores it in IndexedDB
+per host and port within this deployment after a successful pinned handshake.
+Saved connections and restored saved panes use this key. A change to a
+stored key always requires confirmation and shows both fingerprints.
+Cancelling ends the attempt before SSH authenticates to that host.
+A competing decision in another tab closes the stale connection.
 
 Host pinning uses OpenSSH 8.5 or later on the websh server. OpenSSH checks
 the actual handshake before offering SSH credentials. Configured host
@@ -35,10 +40,12 @@ checked alongside native known-hosts policy. If an operator introduces an
 external `KnownHostsCommand`, a connection with an existing browser pin
 is refused so the administrator can reconcile the two policies.
 
-For a manual connection to a new host, or a cached older client, the backend
+An older backend without pinning support cannot open a saved connection
+if this browser has a stored key or **Confirm first SSH host key** is on.
+Otherwise it keeps its legacy behaviour. For legacy connections, unsaved
+manual connections and cached older clients, websh
 connects with `StrictHostKeyChecking=no` by default to avoid
-interactive prompts. **This makes the first connection to any host vulnerable
-to man-in-the-middle attacks** — the server identity is not verified.
+interactive prompts. In these cases the server identity is unverified.
 
 This is acceptable when:
 - You are connecting to your own servers on a trusted network

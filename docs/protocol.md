@@ -68,11 +68,16 @@ Servers advertising `host_key_pin: true` in config support a separate
 OpenSSH public host key (algorithm, space, base64). If confirmation is
 required the server closes that SSH attempt and returns HTTP 409 with
 `code: "host_key_confirmation"`, `host`, `port`, `key` and the OpenSSH
-`fingerprint`. After explicit confirmation, start a new connection with
-the accepted key. A negotiated successful response includes
+`fingerprint`. The client checks the host, port and SHA256 fingerprint.
+By default it accepts the first key automatically. **Confirm first SSH
+host key** in Options enables a prompt on first use. Replacing a stored
+key always requires explicit confirmation. Retry `connect_pinned` once
+with the exact accepted key. A negotiated successful response includes
 `host_key_policy: "browser"` for a pinned handshake or `"operator"` for
-an operator-managed policy. Older servers reject the pinned action before
-starting SSH. The original `connect` action retains legacy behaviour.
+an operator-managed policy. The client stores a browser pin only after
+the pinned handshake succeeds. Older servers reject the pinned action
+before starting SSH. A failed pinned attempt never retries via the
+original `connect` action, which retains legacy behaviour.
 
 ### POST /api/input
 Body: `session_id`, `data` (UTF-8 keystrokes). Reply:

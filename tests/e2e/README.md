@@ -96,9 +96,10 @@ SSH server, Chromium and a one-use password generated inside the container.
 
 The first scenario verifies partial PTY writes, simultaneous file uploads
 and vault initialization, download truncation and replacement of an SSH
-session during a download queue. The second uses two successive host keys
-on one private SSH listener and checks its authentication log before and
-after approval. Both run on pull requests and pushes to main.
+session during a download queue. The second checks automatic first-use
+SSH pinning and mandatory confirmation of a changed key, then switches on
+first-use confirmation for another port. The private SSH server's log
+records when authentication took place. Both run on pull requests and pushes to main.
 
 The runner accepts a Git revision followed by scenario names and runner
 options such as `--repeat 3`. It builds the test image and mounts a read-only

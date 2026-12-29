@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { cfg, sudo, until } from '../lib.mjs';
 
 export const meta = {
-  about:'saved SSH host key requires consent before authentication on first contact and rotation',
+  about:'saved SSH host key auto-pins once, prompts on rotation and allows first-use confirmation',
   ssh:true, local:true, isolatedSsh:true, sudo:true
 };
 
@@ -22,7 +22,8 @@ async function freePort() {
 
 export async function run({b,t}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'websh-hostkey-'));
-  const port = await freePort(), pidfile = path.join(dir,'sshd.pid');
+  const pidfile = path.join(dir,'sshd.pid');
+  let port = await freePort();
   let log, pid;
   async function start(label) {
     const key = path.join(dir,label);
@@ -69,12 +70,9 @@ export async function run({b,t}) {
   try {
     const old = await start('first');
     await attempt();
-    if (!t.ok(await modal(),'first connection requires explicit confirmation')) return;
-    t.ok((await b.ev("document.getElementById('sshHostCurrent').textContent")).includes(old),'first fingerprint matches independent ssh-keygen output');
-    t.ok(!authenticated(),'first challenge used no user authentication');
-    const first = await act('accept');
-    t.ok(first.sid && first.policy==='browser','approval starts strictly verified session');
-    t.ok(await until(()=>accepted()===1,5000)>=0,'fixture saw actual password authentication after consent');
+    if (!t.ok(!await modal() && await b.ev("!!__pinReply.session_id && __pinReply.host_key_policy==='browser'"),
+      'default first connection pins the key without prompting')) return;
+    t.ok(await until(()=>accepted()===1,5000)>=0,'first SSH authentication completed');
     await closeSession();
     await attempt();
     t.ok(!await modal() && await b.ev('!!__pinReply.session_id'),'unchanged host reconnects without a second prompt');
@@ -91,6 +89,30 @@ export async function run({b,t}) {
     if (!t.ok(await modal(),'cancel leaves the previous trust decision intact')) return;
     t.ok((await act('accept')).sid && await until(()=>accepted()===1,5000)>=0,
       'authentication resumes only after accepting the replacement key');
+    await closeSession();
+
+    // A different port is a first contact even on the same host.
+    const freshPort = await freePort();
+    await stop();
+    port = freshPort;
+    const fresh = await start('manual');
+    const enabled = await b.ev(`(() => {
+      openOptions();
+      const row = [...document.querySelectorAll('#ovOpt .opt-row')].find(r => /SSH/i.test(r.textContent));
+      const box = row && row.querySelector('input[type=checkbox]');
+      if (!box || box.checked) return false;
+      box.click();
+      closeOptions();
+      return box.checked;
+    })()`);
+    if (!t.ok(enabled, 'Options lets the user require first-use SSH confirmation')) return;
+    await attempt();
+    if (!t.ok(await modal(),'opt-in first connection requires explicit confirmation')) return;
+    t.ok((await b.ev("document.getElementById('sshHostCurrent').textContent")).includes(fresh),'first fingerprint matches independent ssh-keygen output');
+    t.ok(!authenticated(),'first challenge used no user authentication');
+    const first = await act('accept');
+    t.ok(first.sid && first.policy==='browser','approval starts strictly verified session');
+    t.ok(await until(()=>accepted()===1,5000)>=0,'fixture saw actual password authentication after consent');
   } finally {
     await closeSession();
     await stop();

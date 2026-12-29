@@ -252,7 +252,13 @@ async function commitSshHostKey(slot, previous, key, fingerprint, signal) {
     request.onsuccess = () => {
       if (signal.aborted) return;
       let current = request.result;
-      if ((current && current.version) !== (previous && previous.version)) return;
+      if ((current && current.version) !== (previous && previous.version)) {
+        // Two panes restored together can both verify the same first
+        // key. Share only that initial decision, never a later rotation.
+        ok = previous == null && current && current.version === 1 &&
+             current.key === key && current.fingerprint === fingerprint;
+        return;
+      }
       if (!current || current.key !== key) {
         store.put({key, fingerprint, version: (current ? current.version : 0) + 1}, id);
       }
@@ -264,6 +270,7 @@ async function commitSshHostKey(slot, previous, key, fingerprint, signal) {
 }
 
 async function connectWithHostKey(body, host, port, saved, signal) {
+  if (signal.aborted) return {error: 'SSH connection cancelled.'};
   // Free-form connects don't require working browser storage. A saved
   // pane retains its verification requirement across refresh/reconnect.
   if (!saved) return api('connect', {body: body});
@@ -275,7 +282,9 @@ async function connectWithHostKey(body, host, port, saved, signal) {
   catch (e) { return {error: 'Cannot read trusted SSH host keys in this browser.'}; }
   if (signal.aborted) return {error: 'SSH connection cancelled.'};
   if (!serverConfig || !serverConfig.host_key_pin) {
-    if (previous) return {error: 'This server cannot verify the saved SSH host key.'};
+    if (previous || settings.confirmSshHostKey) {
+      return {error: 'This server cannot verify the saved SSH host key.'};
+    }
     return api('connect', {body: body});     // older backend, no recorded pin
   }
   if (previous && (!previous.key || !previous.fingerprint || !previous.version)) {
@@ -295,7 +304,11 @@ async function connectWithHostKey(body, host, port, saved, signal) {
     let hash = await crypto.subtle.digest('SHA-256', _b64dec(bits[1]));
     fingerprint = 'SHA256:' + _b64enc(new Uint8Array(hash)).replace(/=+$/, '');
     if (fingerprint !== reply.fingerprint) return {error: 'SSH host fingerprint does not match its public key.'};
-    if (!await askSshHostKey(host, port, previous && previous.fingerprint, fingerprint, signal) || signal.aborted) {
+    // Only the first-use prompt is optional. Still retry with the exact
+    // offered key and publish it only after the pinned handshake succeeds.
+    let ask = previous || settings.confirmSshHostKey;
+    if ((ask && !await askSshHostKey(host, port, previous && previous.fingerprint, fingerprint, signal)) ||
+        signal.aborted) {
       return {error: 'SSH host key confirmation cancelled.'};
     }
     key = reply.key;
@@ -1024,6 +1037,8 @@ const DEFAULT_SETTINGS = {
   fbShowHidden: false,
   // Ctrl+V pastes instead of sending ^V. See _ctrlVShouldPaste().
   ctrlVPaste: true,
+  // Saved SSH hosts only. Changes to a stored key always need confirmation.
+  confirmSshHostKey: false,
   // "Encrypt traffic inside websh" (see "Sealed channel"). Off: every
   // request is exactly what it was before the option existed.
   sealed: false
@@ -10487,6 +10502,7 @@ function openOptions(){
   $('optWeight').value = settings.fontWeight;
   $('optWeightVal').textContent = settings.fontWeight;
   let cv = $('optCtrlVPaste'); if (cv) cv.checked = !!settings.ctrlVPaste;
+  let hk = $('optConfirmSshHostKey'); if (hk) hk.checked = !!settings.confirmSshHostKey;
   let cc = $('optTmuxClipboard'); if (cc) cc.checked = !!settings.tmuxClipboard;
   let ch = $('optTmuxHistory'); if (ch) ch.value = settings.tmuxHistory;
   renderSealedState();
@@ -10664,6 +10680,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   let sc = $('optSealed');
   if (sc) sc.addEventListener('change', () => setSealed(sc.checked));
+  let hk = $('optConfirmSshHostKey');
+  if (hk) hk.addEventListener('change', () => {
+    settings.confirmSshHostKey = hk.checked; saveSettings();
+  });
   let cc = $('optTmuxClipboard'), ch = $('optTmuxHistory');
   if (cc) cc.addEventListener('change', () => { settings.tmuxClipboard = cc.checked; saveSettings(); pushTmuxOptionsToActiveSessions(); });
   if (ch) ch.addEventListener('change', () => {

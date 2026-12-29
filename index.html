@@ -759,6 +759,13 @@
     <div class="opt-hint">How many lines of output to keep above the screen. More lines = longer history to scroll through.</div>
     <div class="opt-section-hd">Network</div>
     <div class="opt-row">
+      <label for="optConfirmSshHostKey">Confirm first SSH host key</label>
+      <div class="opt-ctl">
+        <input type="checkbox" id="optConfirmSshHostKey" aria-describedby="optSshHostKeyHint">
+      </div>
+    </div>
+    <div class="opt-hint" id="optSshHostKeyHint">For saved connections, this browser trusts the first key automatically by default. An attacker could impersonate the host on first use. Turn this on to check the fingerprint yourself. Key changes always require confirmation.</div>
+    <div class="opt-row">
       <label for="optSealed">Encrypt traffic inside websh</label>
       <div class="opt-ctl">
         <input type="checkbox" id="optSealed">
