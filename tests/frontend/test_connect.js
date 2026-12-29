@@ -11194,17 +11194,25 @@ test('solo (break): the bar flips while output floods: still one resize, output 
   await settled(win, a);
   const b = await tSplit(win, a, 'h', 'b.host');
   if (!b) { ok(false, 'setup'); cleanup(env); return; }
-  await settled(win, a);
+  // ResizeObserver may not have delivered the new split geometry yet.
+  // Waiting for equality between two still-old sizes would include the
+  // split's delayed resize in the count for the following close.
+  if (!await until(() => a.term.rows === 22 && serverSize(env, a.sid) === '80x22' &&
+                   !a.resizeTimer && !a._fitInFlight, 2500)) {
+    ok(false, 'the split settled at 80x22 on the client and server before the flood');
+    cleanup(env);
+    return;
+  }
   const written = [];
   const w0 = a.term.write.bind(a.term);
   a.term.write = d => { written.push(typeof d === 'string' ? d : String.fromCharCode.apply(null, Array.from(d))); };
   const mark = env.log.length;
   let n = 0;
   const flood = setInterval(() => { for (let k = 0; k < 5; k++) win.handleOutputPayload(a, {data: b64(win, 'L' + (++n) + '\n'), alive: true}, a.sid); }, 1);
-  await sleep(30);
+  await until(() => n > 20, 1000);
   win.closePane(b.id);
-  await until(() => a.term.rows === 24, 1000);
-  await sleep(300);
+  ok(await until(() => a.term.rows === 24 && serverSize(env, a.sid) === '80x24' &&
+                 !a.resizeTimer && !a._fitInFlight, 2500), 'the close settled on both sides under load');
   clearInterval(flood);
   a.term.write = w0;
   const rs = sizesSent(env, 'sid-a.host', mark);
