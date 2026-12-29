@@ -771,9 +771,7 @@ class TestFinalizeUpload(unittest.TestCase):
         return s
 
     def test_non_persistent_returns_signal(self):
-        # Caller relies on the literal "non-persistent" string to know
-        # it should fall back to the foreground-mv path. Test guards
-        # the exact return value so a typo doesn't break that contract.
+        # A legacy call with no explicit destination retains its signal.
         s = self._fake_session(persistent=False)
         ok, msg = s.finalize_upload("tmp", "final.txt")
         self.assertFalse(ok)
@@ -834,29 +832,20 @@ class TestFinalizeUpload(unittest.TestCase):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     def test_falls_back_to_home_when_tmux_unavailable(self):
-        # The remote command does `[ -n "$cwd" ] || cwd="$HOME"` —
-        # we want to make sure that fallback is in the script, since
-        # tmux can fail (e.g. session was killed between connect and
-        # finalize) and we don't want the mv to end up in /.
-        tmpdir = tempfile.mkdtemp()
-        sock = os.path.join(tmpdir, "mux.sock")
-        open(sock, "w").close()
-        try:
-            s = self._fake_session(control_path=sock)
-            captured = {}
-            def fake_run(cmd, **kw):
-                captured["remote"] = cmd[-1]
-                class R:
-                    returncode = 0
-                    stdout = b""
-                    stderr = b""
-                return R()
-            with unittest.mock.patch.object(server.subprocess, "run", fake_run):
-                s.finalize_upload("t", "f")
-            self.assertIn('cwd="$HOME"', captured["remote"])
-        finally:
-            import shutil
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        # The tmux session may have disappeared between staging and
+        # placement. Run the actual remote command with a failing tmux.
+        with tempfile.TemporaryDirectory() as home:
+            s = self._fake_session(tmux_cmd="false")
+            s._mux_ready = lambda: True
+            s._mux_argv = lambda cmd: ["env", "HOME=" + home, "sh", "-c", cmd]
+            with open(os.path.join(home, "staged"), "wb") as file:
+                file.write(b"content")
+            ok, path = s.finalize_upload("staged", "report.txt")
+            self.assertTrue(ok, path)
+            self.assertEqual(path, os.path.join(home, "report.txt"))
+            self.assertEqual(os.listdir(home), ["report.txt"])
+            with open(path, "rb") as file:
+                self.assertEqual(file.read(), b"content")
 
     def test_nonzero_exit_returns_error(self):
         tmpdir = tempfile.mkdtemp()

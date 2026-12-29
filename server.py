@@ -40,7 +40,7 @@ API endpoints:
     POST /api/resize      — resize terminal
     POST /api/disconnect  — close session
     POST /api/upload      — stream a file body to $HOME/<path> on remote
-    POST /api/upload_finalize — mv an uploaded tmp into pane cwd (persistent)
+    POST /api/upload_finalize — publish a staged upload over ControlMaster
     POST /api/upload_cancel — remove a partial/staged upload tmp
     POST /api/tmux_options — push tmux options live into a persistent session
     GET  /api/tmux_capture — capture full tmux pane buffer (persistent only)
@@ -3961,26 +3961,17 @@ class SSHSession(object):
             return False, "client sent fewer bytes than Content-Length"
         return True, ""
 
-    def finalize_upload(self, tmp_name, final_name, dest_dir=None):
+    def finalize_upload(self, tmp_name, final_name, dest_dir=None, *, home=False):
         """Move $HOME/<tmp_name> into a directory on the remote host
         with auto-increment-on-conflict — without typing into the
         foreground PTY.
 
-        dest_dir is an absolute remote path (the directory the file
-        browser is showing) — validated by the caller. Without one the
-        destination is the foreground tmux pane's cwd, read from tmux's
-        own `#{pane_current_path}`, which is the cross-platform way to
-        learn it without /proc introspection; that path is
-        persistent-only and returns (False, 'non-persistent') for other
-        sessions so the caller can fall back to a client-side foreground
-        mv (which has its own alt-screen guard for vim/less/htop).
-
-        An explicit dest_dir needs no tmux — only the ControlMaster
-        side-channel every session has — so uploads aimed at a chosen
-        directory are keystroke-free for non-persistent panes too.
+        An absolute dest_dir or home=True works on any session. Without
+        either, only tmux can resolve the foreground pane's directory.
+        Keep the non-persistent response for clients that omit both.
 
         Returns (ok, final_path_or_error)."""
-        if dest_dir is None and (not self.persistent or not self.slot_id):
+        if not home and dest_dir is None and (not self.persistent or not self.slot_id):
             return False, "non-persistent"
         if _ambiguous_file_path(dest_dir) or _ambiguous_file_path(final_name):
             return False, _UNADDRESSABLE_NAME
@@ -3992,18 +3983,17 @@ class SSHSession(object):
         # decoded values land in shell vars and never touch the parser.
         b_tmp = base64.b64encode(tmp_name.encode("utf-8")).decode("ascii")
         b_final = base64.b64encode(final_name.encode("utf-8")).decode("ascii")
-        target = "websh-" + (self.slot_id or "")
 
-        if dest_dir is not None:
+        if home:
+            cwd_expr = 'cwd="$HOME"; '
+        elif dest_dir is not None:
             # The caller named the directory: decode it into $cwd the same
             # way as every other name, so a directory with spaces, quotes
             # or a newline in it is never parsed as shell syntax.
             b_dir = base64.b64encode(dest_dir.encode("utf-8")).decode("ascii")
             cwd_expr = _sh_b64('c', b_dir) + '; cwd="$c"; '
         else:
-            cwd_expr = ('cwd=$(' + self.tmux_cmd + ' display -p -t ' + target +
-                        ' "#{pane_current_path}" 2>/dev/null); '
-                        '[ -n "$cwd" ] || cwd="$HOME"; ')
+            cwd_expr = self.pane_cwd_expr() + 'cwd="${D:-$HOME}"; '
 
         # Prepare the file on the destination filesystem. Linking into "."
         # publishes the staging file's basename with one no-replace syscall,
@@ -4083,8 +4073,14 @@ class SSHSession(object):
         that covers them when the remote shell emits it."""
         if not self.persistent or not self.slot_id:
             return ""
-        return ('D=$(' + self.tmux_cmd + ' display -p -t websh-' +
-                self.slot_id + ' "#{pane_current_path}" 2>/dev/null); ')
+        # Command substitution drops *all* trailing newlines. Protect
+        # the output with a sentinel and trim exactly one character
+        # (tmux display -p's record delimiter) plus the sentinel. Both
+        # listing and placement must preserve the directory verbatim.
+        target = shlex.quote("=websh-" + self.slot_id + ":")
+        return ('D=$(' + self.tmux_cmd + ' display -p -t ' + target +
+                ' "#{pane_current_path}" 2>/dev/null && printf x) '
+                '&& [ "$D" != x ] && D=${D%?x} || D=; ')
 
     def list_dir(self, remote_path, pane_cwd=False):
         """List a directory via the ControlMaster side-channel.
@@ -6865,13 +6861,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "invalid path"}, 400)
             return
 
+        declared = self.headers.get("Content-Length", "")
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            length = int(declared) if re.fullmatch(r"[0-9]+", declared) else -1
         except ValueError:
-            length = 0
+            length = -1
         body_stream = self.rfile
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0]
-        if ctype.strip().lower() == "application/json" and length > 0:
+        if ctype.strip().lower() == "application/json" and length >= 0:
             # A text piece: {"b64": "<base64>"}, the same bytes a raw
             # piece carries. The client falls back to it when something
             # on the user's machine blocks binary POSTs (an HTTPS-
@@ -6902,7 +6899,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body_stream = io.BytesIO(data)
             length = len(data)
-        if length <= 0:
+        # Only an explicit first piece may create an empty file. Its
+        # normal size check and non-truncating write protect existing
+        # bytes. Missing lengths and empty legacy overwrites stay errors.
+        if length < 0 or (length == 0 and params.get("offset") != ["0"]):
             self._json({"error": "empty body"}, 400)
             return
         # `offset`: this body is one piece of the file, to be appended at
@@ -6958,21 +6958,10 @@ class Handler(BaseHTTPRequestHandler):
         self._json(reply)
 
     def _upload_finalize(self):
-        """POST /api/upload_finalize — for persistent sessions, move
-        an already-uploaded $HOME/<tmp> file into the foreground tmux
-        pane's cwd via the ControlMaster side-channel. Side-channel
-        only, no foreground keystrokes — safe regardless of what app
-        is in front (vim/less/htop/TUI). Returns the final absolute
-        path on success, or `non-persistent` so the client knows to
-        fall back to its own foreground-mv path.
-
-        With an explicit `dir` (an absolute remote path — the directory
-        the file browser is showing) the file lands there instead, and
-        the move works for non-persistent sessions too: naming the
-        destination removes the only thing tmux was needed for. It grants
-        no new access — the same user could `mv` there from the shell.
-
-        Body: { session_id, tmp, final, dir? }."""
+        """POST /api/upload_finalize { session_id, tmp, final, dir?, home? }.
+        Publish over the SSH side channel only. A chosen absolute directory
+        or the remote home directory needs no tmux or foreground input.
+        With neither, preserve the tmux lookup and non_persistent reply."""
         if self._side_channel_throttled():
             return
         body = self._json_body()
@@ -7005,10 +6994,17 @@ class Handler(BaseHTTPRequestHandler):
         if dest_dir is not None and self._bad_dest_dir(dest_dir):
             self._json({"error": "invalid dir"}, 400)
             return
+        home = body.get("home", False)
+        if not isinstance(home, bool) or (home and dest_dir is not None):
+            self._json({"error": "invalid home"}, 400)
+            return
         session = self._require_session(sid)
         if session is None:
             return
-        ok, msg = session.finalize_upload(tmp, final, dest_dir)
+        if home:
+            ok, msg = session.finalize_upload(tmp, final, home=True)
+        else:
+            ok, msg = session.finalize_upload(tmp, final, dest_dir)
         if not ok:
             # `non-persistent` is an expected, non-error outcome —
             # surface it with 200 so the client can branch cleanly

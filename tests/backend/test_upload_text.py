@@ -102,7 +102,38 @@ class TestUploadTextConfig(LiveServerCase):
         self.assertEqual(body["proto"], 1, "additive: proto stays 1")
 
 
+class TestHomeUpload(_UploadCase):
+    def test_explicit_home_placement_on_plain_session_preserves_siblings(self):
+        stage = ".websh-tmp-home"
+        self.assertEqual(self.up(stage, b"new", offset=0)[0], 200)
+        with open(os.path.join(self.home, "report.txt"), "wb") as file:
+            file.write(b"old")
+        body = {"session_id": self.sid, "tmp": stage, "final": "report.txt"}
+        # A legacy call still gets its original response.
+        reply, code = self._post("/api/upload_finalize", body)
+        self.assertEqual((code, reply), (200, {"ok": False, "non_persistent": True}))
+        reply, code = self._post("/api/upload_finalize", dict(body, home=True))
+        self.assertEqual((code, reply), (200, {
+            "ok": True, "path": os.path.join(self.home, "report(1).txt")}))
+        self.assertEqual(self.file("report.txt"), b"old")
+        self.assertEqual(self.file("report(1).txt"), b"new")
+        self.assertIsNone(self.file(stage))
+
+
 class TestUploadTextBody(_UploadCase):
+
+    def test_empty_first_piece_creates_a_file_without_erasing_staged_bytes(self):
+        for text in (False, True):
+            with self.subTest(text=text):
+                name = ".websh-tmp-empty-" + str(text)
+                code, reply = self.up(name, b"", offset=0, text=text)
+                self.assertEqual(code, 200, reply)
+                self.assertEqual((reply["bytes"], reply["size"]), (0, 0))
+                self.assertEqual(self.file(name), b"")
+                self.assertEqual(self.up(name, b"keep", offset=0, text=text)[0], 200)
+                code, reply = self.up(name, b"", offset=0, text=text)
+                self.assertEqual((code, reply.get("size")), (409, 4))
+                self.assertEqual(self.file(name), b"keep")
 
     def test_decoded_bytes_are_written_with_the_raw_reply_shape(self):
         data = os.urandom(70000) + b"\x00\xff\n{\"b64\": \"x\"}"

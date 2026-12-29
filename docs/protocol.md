@@ -257,8 +257,13 @@ the same positions instead of appending them twice. A repeated first
 piece cannot erase later pieces. To start over, use a fresh staging
 path. The client stops with an error if the existing file is larger
 than the selected file, without reusing or finalizing that path.
-Without `offset`, the legacy whole-file request still overwrites its
-destination. The client sends
+An empty file is one piece with `offset=0` and `Content-Length: 0`,
+or the equivalent text body `{"b64":""}` or sealed payload with `len=0`.
+It creates an empty file, succeeds again if the file is still empty,
+and returns `409` if data already exists. Empty bodies without an
+explicit zero offset are rejected. The legacy whole-file request
+without `offset` still overwrites its destination for nonempty files.
+The client sends
 pieces (4 MB, each retried on its own) only when `/api/config` says
 `upload_chunks: true`, because an older server would overwrite the file
 with every piece. Pieces are what let an upload cross a proxy or VPN
@@ -293,27 +298,30 @@ the size the server reports, and remembers that for the browser for
 `api.php` keeps the piece's content type.
 
 ### POST /api/upload_finalize
-Body: `session_id`, `tmp`, `final`, optional `dir`. Moves `$HOME/<tmp>`
-to its destination with collision auto-increment (`a.txt` → `a(1).txt`). A hard link publishes the complete
-file under an unused name. Existing files, directories and dangling
-symlinks occupy their names. A failed placement retains the staged upload.
+Body fields are `session_id`, `tmp`, `final` and optionally `dir` or
+`home`. The server places `$HOME/<tmp>` over the SSH side channel.
+If the name is occupied, it tries a numbered name (`a.txt` → `a(1).txt`).
+Existing files, directories and dangling symlinks occupy their names.
+The access log records the final path in an `upload_place` event.
 
-`dir` is an absolute remote path — the directory the client wants the
-file in, normally the one its file browser is showing. Same validation
-as `rm`/`mkdir`/`mv`: absolute, no NUL, ≤ 4096 bytes, not bare `/`s →
-`400 {"error": "invalid dir"}`. It confers no access the session does
-not already have; the same user could `mv` there from their shell. A
-placement is audited as an `upload_place` access-log event carrying the
-final path (the `upload` event only sees the staging name in `$HOME`).
+- `dir` selects an absolute directory, normally the one on screen in
+  the file browser. A path containing NUL or over 4096 characters
+  returns `400 {"error": "invalid dir"}`.
+- `home: true` selects the remote user's `$HOME` and works on plain SSH.
+  Combining it with `dir` or sending a non-boolean `home` returns 400.
+- With neither option the destination is the active tmux pane's
+  working directory. A plain session returns
+  `{"ok": false, "non_persistent": true}`. Older servers ignore `home`
+  and may return this reply. The client shows the staging name and
+  leaves the file there. It never submits commands to the terminal.
 
-Without `dir` the destination is the foreground tmux pane's cwd, which
-only a tmux-backed session can resolve: others get
-`{"ok": false, "non_persistent": true}` and the client falls back to a
-foreground `mv`. An input acknowledgement only confirms delivery of the
-command to the PTY. The browser asks the user to check its result in
-the terminal. A missing or unsuccessful acknowledgement stops the queue
-and shows the staging name for recovery. With `dir` no tmux is involved, so the move is
-keystroke-free for every session.
+Each transfer belongs to the session that started it. Changing sessions
+stops the queue. The client retries placement only after HTTP 429 with
+`"code": "rate_limited"`, which the server sends before doing any work.
+The wait increases up to ten seconds with a maximum of ten retries.
+After a lost placement reply, check the intended name
+(and numbered variants) in the destination and the staging name in
+`$HOME`. A successful placement may have removed the staging file.
 
 Reply `{"ok": true, "path": abs}`. Failures carry the remote's own
 reason with a matching status: `404` for a missing directory, `403` for
@@ -335,8 +343,9 @@ also reject ambiguous paths. A valid UTF-8 symlink name remains usable.
 
 `cwd=1` ignores `path` and lists the pane's current working directory
 instead, so "where am I" and "what is there" stay one ssh roundtrip.
-Only tmux-backed sessions can resolve one (via `#{pane_current_path}`);
-everything else falls back to `$HOME`. `path` is still required as the
+Both listing and upload placement preserve trailing newlines in the
+directory reported by tmux (`#{pane_current_path}`). Other sessions
+start listings in `$HOME`. `path` is still required as the
 fallback value and must be present. The reply's `path` is always the
 directory actually listed — clients should read their position back
 from it rather than assuming the request was honoured.

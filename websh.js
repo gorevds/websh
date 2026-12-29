@@ -4537,6 +4537,7 @@ function endSession(p, o) {
   invalidateFbPrefetch(p);
   p.fbPrefetchWarmed = null;
   p.sid = null;
+  if (p.upload) uploadActive(p, p.upload);  // stop this session's queue now
   // The tracked cwd belongs to the shell that just went away; a
   // reconnect starts somewhere else and must re-learn it.
   p.cwd = '';
@@ -8033,19 +8034,21 @@ function renderServerConnections() {
 // ── File upload (binary stream via SSH ControlMaster) ───────────────
 function delay(ms) { return new Promise(r => { setTimeout(r, ms); }); }
 
-function bgSend(u, data) {
-  if (!u || !u.bgSid) return Promise.reject(new Error('no background session'));
-  return api('input', { body: { session_id: u.bgSid, data: data } });
-}
 function triggerUpload(id) {
   let p = panes[id];
   if (!p || !p.sid || p.upload || (!p.host && !p.connection)) return;
-  p.el.querySelector(`[data-upload-input="${id}"]`).click();
+  let input = p.el.querySelector(`[data-upload-input="${id}"]`);
+  input.uploadSid = p.sid;
+  input.click();
 }
 
 function handleUpload(id, input) {
   let files = Array.prototype.slice.call(input.files || []);
   input.value = '';
+  if (input.uploadSid && (!panes[id] || input.uploadSid !== panes[id].sid)) {
+    showToast('Session changed. Choose the files again.', 'warn');
+    return;
+  }
   startUploadFiles(id, files);
 }
 
@@ -8060,24 +8063,22 @@ function uploadBlocker(p) {
 }
 
 // o.destDir: an absolute remote directory to drop the files into -
-// what the file browser is showing. Without it the destination is the
-// pane's own working directory, as before.
+// what the file browser is showing. Without it use the tmux working
+// directory for a persistent pane, or the remote home for plain SSH.
+// OSC 7 is terminal output, never authority to choose a write target.
 function startUploadFiles(id, files, o) {
   let p = panes[id];
   if (!files.length || uploadBlocker(p)) return;
   let totalSize = 0;
   files.forEach(f => { totalSize += f.size });
   p.upload = {
+    sid: p.sid, home: !p.persistent && !(o && o.destDir),
     files:files, fileIndex:0, cancelled:false,
     destDir: (o && o.destDir) || null,
     totalSize:totalSize, sentBytes:0, fileOffset:0, fileSize:0,
     currentFile:null, currentTmp:null, xhr:null,
-    // Persistent sessions: server-side finalize landed each file at
-    // a known absolute path. Surfaced in the final banner so the
-    // user knows exactly where each upload went.
     placed:[],
-    // Non-persistent + alt-screen: mv was skipped, file is at
-    // $HOME/.websh-tmp-* and the user must move it themselves.
+    // Older servers can decline placement on a plain session.
     staged:[]
   };
   showUploadProgress(p);
@@ -8088,7 +8089,7 @@ function startUploadFiles(id, files, o) {
 // ── Drag-and-drop upload ────────────────────────────────────────────
 // Dropping files on a pane uploads them exactly like the Upload button
 // (same destination: the pane's working directory on persistent panes,
-// $HOME + mv otherwise). Folders are refused - the upload pipeline
+// $HOME otherwise). Folders are refused - the upload pipeline
 // streams single files.
 function _dragHasFiles(ev) {
   let t = ev.dataTransfer && ev.dataTransfer.types;
@@ -8113,7 +8114,8 @@ function showDropTargetOn(el, why, msg) {
 }
 
 function showDropTarget(p) {
-  showDropTargetOn(p.el, uploadBlocker(p), 'Drop to upload');
+  showDropTargetOn(p.el, uploadBlocker(p), p.persistent
+    ? 'Drop to upload' : 'Drop to upload to $HOME. Use the file browser to choose a folder.');
 }
 
 function hideDropTarget(el) {
@@ -8209,125 +8211,76 @@ document.addEventListener('dragend', clearAllDropTargets);
   document.addEventListener(t, clearAllDropTargets, true));
 window.addEventListener('blur', clearAllDropTargets);
 
-// Encode filename as base64 to avoid ANY shell injection
-function safeShellName(name) { return btoa(unescape(encodeURIComponent(name))); }
-
-// Move uploaded tmp file from $HOME → cwd of foreground shell, with
-// auto-increment if a file with that name already exists.
-function makeUploadMvCmd(finalName, tmpName) {
-  let bf = safeShellName(finalName);
-  let bt = safeShellName(tmpName);
-  // Use a subshell for the EXIT trap. Keep the temporary upload until the
-  // destination has acquired its own link, also across filesystems.
-  return "( " +
-    `t="$(printf %s ${bt} | base64 -d; printf .)"; t="$HOME/\${t%.}"; ` +
-    `f="$(printf %s ${bf} | base64 -d; printf .)"; f=\${f%.}; ` +
-    '[ -f "$t" ] && [ ! -L "$t" ] || exit 1; stage=$(mktemp -d ./.websh-place.XXXXXXXX) || exit 1; ' +
-    "old=$f; trap 'rm -f -- \"$stage/$old\" \"$stage/$f\"; rmdir -- \"$stage\"' EXIT; " +
-    'ln -- "$t" "$stage/$f" 2>/dev/null || cp -p -- "$t" "$stage/$f" || exit 1; ' +
-    'o=$f; b=${f%.*}; e=${f##*.}; n=0; ' +
-    'while [ -e "./$f" ] || [ -L "./$f" ] || ! ln -- "$stage/$f" . 2>/dev/null; do ' +
-      'if [ ! -e "./$f" ] && [ ! -L "./$f" ]; then ' +
-        'marker="$stage/.missing"; [ "$f" != .missing ] || marker="$stage/.missing2"; if ln -s -- "$marker/$f" . 2>/dev/null || { [ ! -e "./$f" ] && [ ! -L "./$f" ] && (set -C; : > "./$f") 2>/dev/null; }; then ' +
-          'mv -f -- "$stage/$f" "./$f" || { rm -- "./$f"; exit 1; }; break; fi; ' +
-        '[ -e "./$f" ] || [ -L "./$f" ] || exit 1; fi; ' +
-      'old=$f; n=$((n+1)); ' +
-      'if [ "$b.$e" = "$o" ]; then f="$b($n).$e"; else f="$o($n)"; fi; ' +
-      'mv -- "$stage/$old" "$stage/$f" || exit 1; ' +
-    'done; rm -- "$t" )\n';
+// A reconnect can change host or account. Stop even between pieces,
+// while encoding a text body, or while waiting for a retry. The saved
+// session id also scopes cancellation and every request already built.
+function uploadActive(p, u) {
+  if (!u || u.cancelled || p.upload !== u) return false;
+  if (p.sid === u.sid && u.sid) return true;
+  let why = 'the original session disconnected';
+  finishUpload(p, false, u.finalizing ? describeFinalizeError(why, u) : why);
+  return false;
 }
 
-// After bytes have landed at $HOME/<tmp>, move them into the user's
-// shell cwd. Persistent sessions take the server-side path: a single
-// /api/upload_finalize call uses tmux's #{pane_current_path} +
-// ControlMaster to do the mv with no foreground keystrokes, so vim,
-// less, htop etc. are never disturbed. Non-persistent sessions fall
-// back to typing the mv into the foreground PTY (the only thing
-// that knows their cwd), with an alt-screen guard so the keystrokes
-// are skipped while a TUI is in front — those files are surfaced as
-// staged at $HOME/.websh-tmp-* in the upload banner so the user can
-// move them by hand.
-function finalizeUploadedFile(p, file) {
-  let u = p.upload;
+// Never type a placement command into the foreground program. Even a
+// normal screen can be an editor or a shell with a partially typed line.
+async function finalizeUploadedFile(p, u) {
   let tmp = u.currentTmp, fname = u.currentFile;
-  // A named destination needs no tmux and no keystrokes, so it is the
-  // server path for every pane - the foreground mv below exists only
-  // because a non-persistent shell's cwd is unknowable from here.
-  if (p.persistent || u.destDir) {
-    let body = { session_id: p.sid, tmp: tmp, final: fname };
-    if (u.destDir) body.dir = u.destDir;
-    return api('upload_finalize', { body: body })
-      .then(r => {
-        if (r && r.ok && r.path) {
-          u.placed.push({ name: fname, path: r.path });
-          return;
-        }
-        // Server says non-persistent (shouldn't happen for a persistent
-        // pane, but is the documented graceful-fallback shape) — fall
-        // through to the keystroke path. Any other error is a hard
-        // failure.
-        if (r && r.non_persistent && !u.destDir && p.upload === u && !u.cancelled)
-          return foregroundMv(p, fname, tmp);
-        return Promise.reject(r && r.error ? r.error : 'finalize failed');
-      });
+  let body = { session_id: u.sid, tmp: tmp, final: fname };
+  if (u.destDir) body.dir = u.destDir;
+  else if (u.home) body.home = true;
+  // Only websh's explicit pre-operation rate limit is retryable.
+  // A proxy can return its own 429 or 502 after a successful move.
+  // Ten waits span the one-minute window at the normal retry base.
+  let r;
+  for (let attempt = 0; uploadActive(p, u); attempt++) {
+    u.finalizing = true;
+    r = await api('upload_finalize', { body: body });
+    if (!uploadActive(p, u)) return;
+    if (!r || r._status !== 429 || r.code !== 'rate_limited') break;
+    if (attempt >= 10) throw new Error('the server kept asking to slow down');
+    u.finalizing = false;
+    await delay(Math.min(10000, UPLOAD_RETRY_BASE_MS * 2 ** attempt));
   }
-  return foregroundMv(p, fname, tmp);
-}
-
-// Type the mv into the foreground PTY. Only path that knows the
-// non-persistent shell's cwd. Skipped under alt-screen so we don't
-// stuff text into a running editor.
-function foregroundMv(p, fname, tmp) {
-  let u = p.upload;
-  let altScreen = p.term && p.term.buffer.active &&
-    p.term.buffer.active.type === 'alternate';
-  if (altScreen) {
-    u.staged.push({ name: fname, tmp: tmp });
-    return Promise.resolve();
-  }
-  // An input ACK covers the PTY write. Only the foreground shell can
-  // tell whether the command ran, and with which destination name.
-  u.foregroundPending = true;
-  let controller = new AbortController();
-  let timer = setTimeout(() => controller.abort(), INPUT_STALL_MS);
-  return api('input', { body: { session_id: p.sid, data: makeUploadMvCmd(fname, tmp) },
-                        signal: controller.signal }).then(r => {
-    if (!r || r.ok !== true || r.error || r.alive === false ||
-        (r._status != null && !(r._status >= 200 && r._status < 300))) {
-      throw new Error((r && typeof r.error === 'string' && r.error) ||
-                      'no acknowledgement from the terminal');
+  if (!uploadActive(p, u)) return;
+  if (r && (r._status == null || r._status === 200) && !r.error) {
+    if (r.ok === true && typeof r.path === 'string' && r.path.startsWith('/')) {
+      u.placed.push({ name: fname, path: r.path });
+      u.finalizing = false;
+      return;
     }
-    if (!u.submitted) u.submitted = [];
-    u.submitted.push({ name: fname, tmp: tmp });
-    u.foregroundPending = false;
-  }).finally(() => clearTimeout(timer));
+    if (r.non_persistent === true && !u.destDir) {
+      u.staged.push({ name: fname, tmp: tmp });
+      u.finalizing = false;
+      return;
+    }
+  }
+  throw new Error((r && typeof r.error === 'string' && r.error) || 'finalize failed');
 }
 
-// The bytes are safe in $HOME/<tmp>; only the move failed. Say where
-// they are and WHY the move failed - the server's reason (a folder that
-// vanished, a read-only one) is what the user needs to act on, and the
-// destination is the one they chose, not "the current directory".
+// Losing the reply can mean the host already placed the file and
+// removed the temporary name. Give both places to check, never claim a
+// copy still exists at either path.
 function describeFinalizeError(err, u) {
-  let where = u && u.destDir ? u.destDir : 'the current directory';
-  let tmp = u && u.currentTmp ? ' as ' + u.currentTmp : '';
+  u = u || {};
+  let where = u.destDir || (u.home ? 'your home folder' : 'the current directory in tmux');
   let reason = typeof err === 'string' ? err : (err && err.message) || '';
-  if (u && u.foregroundPending) {
-    return 'placement unconfirmed' + (reason ? ' (' + reason + ')' : '') +
-      '. Check the terminal, the destination folder and $HOME/' + u.currentTmp;
+  // Translate only the standard responses. Preserve more specific
+  // reasons returned by the host, including read-only filesystem errors.
+  if (/^no such file or directory$/i.test(reason)) {
+    reason = where + ' no longer exists';
+  } else if (/^permission denied$/i.test(reason)) {
+    reason = 'no permission to write to ' + where;
+  } else if (/^control socket not ready$/i.test(reason)) {
+    reason = 'the connection to the host is not ready yet';
+  } else if (/^not a directory$/i.test(reason)) {
+    reason = where + ' is not a folder';
   }
-  let why;
-  if (/no such file/i.test(reason)) {
-    why = where + ' no longer exists';
-  } else if (/permission|not permitted|read-only/i.test(reason)) {
-    why = 'no permission to write to ' + where;
-  } else if (/control socket not ready/i.test(reason)) {
-    why = 'the connection to the host is not ready yet';
-  } else if (/not a directory/i.test(reason)) {
-    why = where + ' is not a folder';
-  } else {
-    why = 'it could not be moved to ' + where + (reason ? ' (' + reason + ')' : '');
-  }
-  return 'saved to your home folder' + tmp + ', but ' + why;
+  let tmp = u.currentTmp || 'the temporary file';
+  return 'placement unconfirmed' + (reason ? ' (' + reason + ')' : '') +
+    '. Check ' + where + ' for ' + (u.currentFile || 'the file') +
+    ' or a numbered copy. If missing, check ' +
+    (u.home ? 'the same folder' : 'your home folder') + ' for ' + tmp;
 }
 
 // Turn a failed upload into a reason that names the actual problem.
@@ -8422,7 +8375,7 @@ let UPLOAD_WALLCLOCK_MS = 35000;
 
 function uploadNextFile(p) {
   let u = p.upload;
-  if (!u || u.cancelled) return;
+  if (!uploadActive(p, u)) return;
   if (u.fileIndex >= u.files.length) { finishUpload(p, true); return; }
   let file = u.files[u.fileIndex];
   u.fileSize = file.size;
@@ -8444,23 +8397,26 @@ function uploadNextFile(p) {
   u.sealExtra = Math.random() < 0.5;
   // This browser found binary uploads blocked recently: start as text.
   if (!u.text && uploadTextAvailable() && uploadTextMarked()) u.text = true;
-  if (serverConfig && serverConfig.upload_chunks && file.size > 0) {
+  // An empty file is one explicit zero-byte piece at offset zero. The
+  // legacy whole-file path would have permission to truncate a file.
+  if (file.size === 0 || (serverConfig && serverConfig.upload_chunks)) {
     sendUploadPiece(p, u, file, 0);
   } else {
     sendUploadWhole(p, u, file);
   }
 }
 
-function uploadUrl(p, u, offset) {
+function uploadUrl(u, offset) {
   return `${API}?action=upload` +
-    `&session_id=${encodeURIComponent(p.sid)}` +
+    `&session_id=${encodeURIComponent(u.sid)}` +
     `&path=${encodeURIComponent(u.currentTmp)}` +
     (offset === undefined ? '' : `&offset=${offset}`);
 }
 
 function uploadFileDone(p, u, file) {
-  finalizeUploadedFile(p, file).then(() => {
-    if (p.upload !== u || u.cancelled) return;
+  if (!uploadActive(p, u)) return;
+  finalizeUploadedFile(p, u).then(() => {
+    if (!uploadActive(p, u)) return;
     u.sentBytes += file.size;
     u.fileOffset = 0;
     u.fileIndex++;
@@ -8471,7 +8427,7 @@ function uploadFileDone(p, u, file) {
     uploadNextFile(p);
   })
   .catch((err) => {
-    if (p.upload !== u || u.cancelled) return;
+    if (!uploadActive(p, u)) return;
     if (err) console.warn('websh: upload finalize failed:', err);
     finishUpload(p, false, describeFinalizeError(err, u));
   });
@@ -8537,7 +8493,7 @@ function switchUploadToText(p, u) {
 }
 
 function sendUploadPiece(p, u, file, offset) {
-  if (!u || u.cancelled || p.upload !== u) return;
+  if (!uploadActive(p, u)) return;
   // Sealed, every piece of the file is the same size on the wire: the
   // (possibly shrunk) piece size, but never more than the file's bucket.
   let sealed = sealedOn();
@@ -8547,7 +8503,7 @@ function sendUploadPiece(p, u, file, offset) {
   // Text piece: the same bytes as {"b64": ...} (sealed mode is text already).
   let asText = !sealed && !!u.text;
   u.xhr = xhr;
-  xhr.open('POST', uploadUrl(p, u, offset), true);
+  xhr.open('POST', uploadUrl(u, offset), true);
   xhr.setRequestHeader('Content-Type', asText ? 'application/json' : 'application/octet-stream');
   xhr.timeout = UPLOAD_CHUNK_TIMEOUT_MS;
 
@@ -8569,7 +8525,7 @@ function sendUploadPiece(p, u, file, offset) {
     clearWatchdog();
     let deadline = Date.now() + stallMs;
     let expire = () => {
-      if (!u || u.cancelled || p.upload !== u) return;
+      if (!uploadActive(p, u)) return;
       // Timer/clock rounding can run this callback a millisecond early.
       // Wait only the remaining time: treating that as a failed attempt
       // would retry before the shared budget expires, then grant a new
@@ -8593,7 +8549,7 @@ function sendUploadPiece(p, u, file, offset) {
   // bytes actually moving keep a slow-but-live upload alive.
   let lastLoaded = 0;
   xhr.upload.onprogress = e => {
-    if (!u || u.cancelled) return;
+    if (!uploadActive(p, u)) return;
     // A text piece is ~4/3 of the bytes it carries: show file bytes.
     u.fileOffset = offset + (asText && e.total
       ? Math.floor((end - offset) * Math.min(1, e.loaded / e.total)) : e.loaded);
@@ -8628,7 +8584,7 @@ function sendUploadPiece(p, u, file, offset) {
   // `stall`: no reply at all (the watchdog, a timeout) - a cut, but never
   // a reason to try text: nothing says binary was refused.
   let retry = (why, cut, stall) => {
-    if (!u || u.cancelled || p.upload !== u) return;
+    if (!uploadActive(p, u)) return;
     clearWatchdog();
     if (cut) u.cutSeen = true;
     u.lastFailStall = !!stall;
@@ -8655,7 +8611,7 @@ function sendUploadPiece(p, u, file, offset) {
     setTimeout(() => sendUploadPiece(p, u, file, offset), delay);
   };
   xhr.onload = () => {
-    if (!u || u.cancelled) return;
+    if (!uploadActive(p, u)) return;
     clearWatchdog();
     let resp = null;
     try { resp = JSON.parse(xhr.responseText); } catch (e) {}
@@ -8730,7 +8686,7 @@ function sendUploadPiece(p, u, file, offset) {
   armWatchdog();
   if (!asText) { xhr.send(file.slice(offset, end)); return; }
   file.slice(offset, end).arrayBuffer().then(buf => {
-    if (!u || u.cancelled || u.xhr !== xhr) return;
+    if (!uploadActive(p, u) || u.xhr !== xhr) return;
     xhr.send('{"b64":"' + _b64enc(new Uint8Array(buf)) + '"}');
   }, () => { if (u.xhr === xhr) { clearWatchdog(); retry('the file could not be read', false); } });
 }
@@ -8746,7 +8702,7 @@ function uploadDataDone(p, u, file) {
 }
 
 function sendUploadPadding(p, u, file) {
-  if (!u || u.cancelled || p.upload !== u) return;
+  if (!uploadActive(p, u)) return;
   if (u.sealSent >= u.sealT) {
     if (!u.sealExtra) { uploadFileDone(p, u, file); return; }
     u.sealExtra = false;
@@ -8755,11 +8711,11 @@ function sendUploadPadding(p, u, file) {
   let xhr = newApiXhr({to: step, pad: true});
   if (!(xhr instanceof SealedXhr)) { uploadFileDone(p, u, file); return; }  // turned off meanwhile
   u.xhr = xhr;
-  xhr.open('POST', uploadUrl(p, u, file.size), true);
+  xhr.open('POST', uploadUrl(u, file.size), true);
   xhr.timeout = UPLOAD_CHUNK_TIMEOUT_MS;
-  let done = () => { if (u && !u.cancelled && p.upload === u) uploadFileDone(p, u, file); };
+  let done = () => { uploadFileDone(p, u, file); };
   xhr.onload = () => {
-    if (!u || u.cancelled || p.upload !== u) return;
+    if (!uploadActive(p, u)) return;
     if (xhr.status !== 200) { done(); return; }
     u.sealSent += step;
     sendUploadPadding(p, u, file);
@@ -8768,19 +8724,19 @@ function sendUploadPadding(p, u, file) {
   xhr.send(null);
 }
 
-// Older servers (no config.upload_chunks) and empty files: one request.
+// Older servers (no config.upload_chunks): one request.
 function sendUploadWhole(p, u, file) {
   let xhr = newApiXhr(sealedOn() ? {to: u.sealT || sealedUploadBucket(file.size)} : null);
   u.xhr = xhr;
-  xhr.open('POST', uploadUrl(p, u), true);
+  xhr.open('POST', uploadUrl(u), true);
   xhr.setRequestHeader('Content-Type', 'application/octet-stream');
   xhr.upload.onprogress = e => {
-    if (!u || u.cancelled) return;
+    if (!uploadActive(p, u)) return;
     u.fileOffset = e.loaded;
     updateUploadProgress(p);
   };
   xhr.onload = () => {
-    if (!u || u.cancelled) return;
+    if (!uploadActive(p, u)) return;
     let resp = null;
     try { resp = JSON.parse(xhr.responseText); } catch(e) {}
     if (xhr.status !== 200 || !resp || !resp.ok) {
@@ -8789,7 +8745,7 @@ function sendUploadWhole(p, u, file) {
     uploadFileDone(p, u, file);
   };
   xhr.onerror = () => {
-    if (u && !u.cancelled) finishUpload(p, false, describeUploadError(xhr, null, u));
+    if (uploadActive(p, u)) finishUpload(p, false, describeUploadError(xhr, null, u));
   };
   xhr.send(file);
 }
@@ -8884,7 +8840,6 @@ function finishUpload(p, success, reason) {
   closeUploadSession(u);
   let staged = u.staged || [];
   let placed = u.placed || [];
-  let submitted = u.submitted || [];
   // The browser is showing the directory the file just landed in: list
   // it again so the user sees the file instead of having to refresh.
   if (success && u.destDir && _fbId === p.id && _fbCurPath === u.destDir
@@ -8894,38 +8849,34 @@ function finishUpload(p, success, reason) {
   // Banner stays visible longer when there's something the user needs to
   // read and act on — a destination path, or a specific failure reason —
   // so it doesn't vanish before they can take it in.
-  let dismissAfter = (!success || staged.length || submitted.length || placed.length === 1)
-    ? 6000 : 2000;
+  let dismissAfter = (!success || staged.length || placed.length === 1) ? 6000 : 2000;
   settleTransfer(p, 'upload', dismissAfter, (bar, text) => {
-    text.title = submitted.concat(staged).map(f => f.name + ' (staging: $HOME/' + f.tmp + ')').join('\n');
+    let details = placed.map(f => f.path).concat(
+      staged.map(f => f.name + ' in $HOME/' + f.tmp));
     if (success) {
       bar.style.width = '100%'; bar.style.background = 'var(--ok)';
-      if (submitted.length) {
+      if (staged.length) {
         bar.style.background = 'var(--wn)';
-        text.textContent = (submitted.length === 1 ? 'Placement command sent' :
-          'Placement commands sent for ' + submitted.length + ' files') +
-          '. Check the terminal for the result.' +
-          (submitted.length === 1 ? ' Staging name: $HOME/' + submitted[0].tmp + '.' : '') +
-          (staged.length ? ' Still staged in $HOME (alt-screen): ' + staged.map(f => f.tmp).join(', ') : '');
-      } else if (staged.length) {
-        // Files landed in $HOME but auto-mv was skipped (alt-screen).
-        // Tell the user where to look so the upload isn't a silent no-op.
-        text.textContent = staged.length === 1
-          ? 'Saved to $HOME/' + staged[0].tmp + ' (alt-screen — mv manually)'
-          : 'Saved ' + staged.length + ' files to $HOME/.websh-tmp-* (alt-screen)';
-      } else if (placed.length === 1) {
-        // Persistent finalize gave us the absolute path — show it.
-        text.textContent = 'Saved to ' + placed[0].path;
-      } else if (placed.length > 1 && u.destDir) {
-        text.textContent = 'Saved ' + placed.length + ' files to ' + u.destDir;
+        text.textContent = 'Staged at ' + staged.map(f => '$HOME/' + f.tmp).join(', ');
+        showToast(text.textContent + '. Use the file browser to choose a folder.', 'warn');
       } else {
-        text.textContent = 'Upload complete';
+        text.textContent = placed.length === 1 ? 'Saved to ' + placed[0].path :
+          'Saved ' + placed.length + ' files' +
+          (u.destDir ? ' to ' + u.destDir : u.home ? ' to $HOME' : '');
+        if (u.home) showToast(text.textContent + '. Use the file browser to choose a folder.', 'ok');
       }
     } else {
       bar.style.background = 'var(--dg)';
-      text.textContent = (reason ? 'Upload failed: ' + reason : 'Upload failed') +
-        (submitted.length ? '. Previously submitted for placement: ' + submitted.length : '');
+      let count = u.files ? u.files.length : 0;
+      let remaining = count - (u.fileIndex || 0) - 1;
+      text.textContent = 'Upload failed' + (reason ? ': ' + reason : '') +
+        (count > 1 && u.currentFile && !u.finalizing ? ' (' + u.currentFile + ')' : '') +
+        (placed.length ? '. Saved ' + placed.length : '') +
+        (staged.length ? '. Staged ' + staged.length : '') +
+        (remaining > 0 ? '. Files not sent: ' + remaining : '');
+      showToast(text.textContent, 'err');
     }
+    text.title = [text.textContent, ...details].join('\n');
   });
 }
 
@@ -8935,10 +8886,15 @@ function cancelUpload(id) {
   let u = p.upload;
   // Finished already (success or failure; finishUpload sets cancelled):
   // the X is dismissing the result banner. Cancelling here used to POST
-  // upload_cancel for the staged file - after a failed move that is the
-  // ONLY copy, which the banner had just said was safe in $HOME - and
-  // relabel a "Saved to ..." banner as "Cancelled".
+  // upload_cancel for the staged file, potentially removing the only
+  // copy left on the host after a placement failure.
   if (u.cancelled) { dismissTransfer(p, 'upload'); return; }
+  // An in-flight placement may already have succeeded. Never race it
+  // with cleanup or report a definite cancellation.
+  if (u.finalizing) {
+    finishUpload(p, false, describeFinalizeError('cancel requested', u));
+    return;
+  }
   let tmpName = u.currentTmp;
   u.cancelled = true;
   if (u.xhr) { try { u.xhr.abort(); } catch(e) {} u.xhr = null; }
@@ -8946,7 +8902,7 @@ function cancelUpload(id) {
   // ControlMaster side-channel — keystroke-free, so a TUI in front
   // of the foreground PTY (vim/less/htop) is left alone.
   if (tmpName) {
-    api('upload_cancel', { body: { session_id: p.sid, tmp: tmpName } })
+    api('upload_cancel', { body: { session_id: u.sid, tmp: tmpName } })
       .catch(() => {});
   }
 
@@ -10267,12 +10223,20 @@ function fbUploadHere() {
   let why = fbUploadBlocker();
   if (why) { showToast(why, 'warn'); return; }
   let inp = $('fbUploadInput');
-  if (inp) inp.click();
+  if (inp) {
+    inp.uploadSid = _fbListedSid;
+    inp.uploadDir = _fbCurPath;
+    inp.click();
+  }
 }
 
 function fbHandleUpload(input) {
   let files = Array.prototype.slice.call(input.files || []);
   input.value = '';
+  if (input.uploadSid && (input.uploadSid !== _fbListedSid || input.uploadDir !== _fbCurPath)) {
+    showToast('Session or folder changed. Choose the files again.', 'warn');
+    return;
+  }
   fbStartUpload(files);
 }
 
@@ -10302,8 +10266,10 @@ function paintFbXfer(p) {
   let mine = el.querySelector('.fb-xfer-bar');
   mine.style.width = bar.style.width;
   mine.style.background = bar.style.background || '';
-  el.querySelector('.fb-xfer-text').textContent =
-    src.querySelector('.upload-progress-text').textContent;
+  let text = el.querySelector('.fb-xfer-text');
+  let status = src.querySelector('.upload-progress-text');
+  text.textContent = status.textContent;
+  text.title = status.title;
   el.classList.remove('h');
 }
 

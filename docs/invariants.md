@@ -760,3 +760,36 @@ different connection form can be open at the same time. Keep that
 form intact, including keyboard focus. Show the error and Reconnect
 in the failed pane, including authentication failures. Guarded by
 `browser state: background reconnect` and `reconnect in the bar`.
+
+## File placement
+
+**F1. Uploads never type into the terminal.** A program reading normal
+input can receive a placement command even outside an alternate screen.
+Use the side channel for the selected folder, a tmux pane's directory or
+the plain SSH user's home. An older server may leave a staged file. Show
+its name for recovery. A queue belongs to the session that started it.
+If the pane reconnects, stop the queue. No piece, retry, placement or
+cleanup may use the new session. Guards include backend `TestHomeUpload`,
+frontend `test_upload_placement.js` and browser `releasefaults` with a
+foreground line reader.
+
+**F2. An empty file is a real queue entry.** A zero-length first piece
+at offset zero creates the staged file, preserving the offset check on
+existing files. Empty legacy requests without an offset cannot truncate
+a file. The next file in the queue must arrive. Guards include backend
+`TestUploadTextBody` for raw and JSON bodies, frontend
+`test_upload_placement.js` and browser `releasefaults`.
+
+**F3. Placement retries require a confirmed refusal before execution.**
+A websh rate limit allows retry of that placement with the same staged
+name. A generic HTTP error or a dropped reply can follow a completed
+move. Stop the queue in that case, identify the file, intended folder
+and staging name, and tell the user to check both locations. A successful
+move may have removed the temporary copy. Guards include frontend
+`test_upload_placement.js` and browser `releasefaults`, which drops a
+reply after the real move.
+
+**F4. Listing and placement use the exact tmux directory.** Remove only
+the single newline emitted by tmux. Shell command substitution otherwise
+removes trailing newlines in the directory name too, silently selecting
+a neighbouring directory. Guarded by backend `TestPaneDirectory`.

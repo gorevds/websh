@@ -6548,7 +6548,7 @@ test('upload: an older server (no upload_chunks) still gets the whole file in on
   cleanup(env);
 });
 
-test('upload finalize failure reports bytes-landed without jargon', async () => {
+test('upload finalize failure explains where to check both names without jargon', async () => {
   const env = await mkEnv([
     {action: 'config', response: {restrict_hosts: false, connections: []}},
     {action: 'upload_finalize', response: {error: 'control socket not ready'}},
@@ -6564,12 +6564,14 @@ test('upload finalize failure reports bytes-landed without jargon', async () => 
   const p = win.createPane(root);
   p.sid = 's1'; p.host = 'h'; p.persistent = true;
   win.handleUpload(p.id, {files: [{name: 'doc.pdf', size: 10}], value: ''});
-  await sleep(20);
   const text = p.el.querySelector('[data-upload-progress] .upload-progress-text');
-  // The bytes are in $HOME/<tmp>; the banner now names that file AND the
-  // server's reason ("control socket not ready" here) instead of a fixed
-  // sentence about "the current directory".
-  ok(/^Upload failed: saved to your home folder as \.websh-tmp-[a-z0-9-]+, but the connection to the host is not ready yet$/.test(text.textContent),
+  await until(() => /Upload failed/.test(text.textContent));
+  // The move may have completed before its reply was lost.
+  ok(/^Upload failed: placement unconfirmed/.test(text.textContent) &&
+     /connection to the host is not ready yet/.test(text.textContent) &&
+     /current directory.*doc\.pdf/i.test(text.textContent) &&
+     /home folder.*\.websh-tmp-[a-z0-9-]+/i.test(text.textContent) &&
+     !/saved to your home folder/i.test(text.textContent),
      'finalize-fail message; got ' + JSON.stringify(text.textContent));
   ok(text.textContent.indexOf('$HOME') === -1, 'no $HOME jargon');
   ok(text.textContent.indexOf('control socket') === -1, 'no raw server string');
@@ -6678,9 +6680,8 @@ test('renderSaved coerces a non-numeric port to a number (no injection)', async 
 // deprecated escape()), and refuse a pathologically large payload from a
 // (possibly hostile) remote host.
 test('the X on a failed upload banner dismisses it and keeps the staged file', async () => {
-  // After a failed move the banner says the bytes are safe in $HOME; the
-  // X stayed visible for 6 s and clicking it POSTed upload_cancel for
-  // that exact tmp file - the only copy - which the server deleted.
+  // After a failed move the staged file may be the only copy on the host.
+  // Dismissing its banner used to POST upload_cancel and delete it.
   const plan = FB_PLAN(FB_ENTRIES, '/home/alice').concat([
     {action: 'upload_finalize', response: {error: 'Permission denied'}},
     {action: 'upload_cancel', response: {ok: true}},
@@ -6691,9 +6692,10 @@ test('the X on a failed upload banner dismisses it and keeps the staged file', a
   win.showFileBrowser(p.id);
   await sleep(40);
   win.fbStartUpload([fakeFile('a.txt', 3)]);
-  await sleep(60);
   const text = () => p.el.querySelector('[data-upload-progress] .upload-progress-text').textContent;
-  ok(/saved to your home folder/.test(text()), 'failure banner shown; got ' + text());
+  await until(() => /Upload failed/.test(text()));
+  ok(/placement unconfirmed.*no permission.*a\.txt.*\.websh-tmp-/.test(text()),
+     'failure banner names both possible paths; got ' + text());
   win.cancelTransfer(p.id);                       // the user clicks X
   await sleep(20);
   ok(!env.log.some(r => r.action === 'upload_cancel'), 'staged file NOT deleted');
@@ -6967,26 +6969,6 @@ test('isolate_storage reloads settings from the path-scoped key', async () => {
      'settings read from the path-scoped key; got ' + win.settings.fontSize);
   ok(win.fontSizeVal === 19,
      'fontSize alias re-derived from path-scoped settings; got ' + win.fontSizeVal);
-  cleanup(env);
-});
-
-// =====================================================================
-// The client-side upload-mv collision loop must build name(1), name(2)
-// from the original name, not strip a "(...)" suffix (which mangled real
-// names with parentheses). Mirrors the server-side finalize fix.
-test('makeUploadMvCmd builds the collision counter from the original name', async () => {
-  const env = await mkEnv([{action: 'config', response: {restrict_hosts: false, connections: []}}]);
-  const win = env.win;
-  const cmd = win.makeUploadMvCmd('report(final)', '.websh-tmp-x');
-  const home = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'websh-collision-'));
-  try {
-    fs.writeFileSync(path.join(home,'.websh-tmp-x'),'new');
-    for (const n of ['report(final)','report(final)(1)']) fs.writeFileSync(path.join(home,n),'old');
-    require('node:child_process').execFileSync('sh',['-c',cmd],{cwd:home,env:{...process.env,HOME:home},stdio:'pipe'});
-    ok(fs.readFileSync(path.join(home,'report(final)(2)'),'utf8') === 'new', 'next suffix preserves original parentheses');
-    ok(['report(final)','report(final)(1)'].every(n => fs.readFileSync(path.join(home,n),'utf8') === 'old'),
-       'existing files retain original content');
-  } finally { fs.rmSync(home,{recursive:true,force:true}); }
   cleanup(env);
 });
 
@@ -8596,7 +8578,8 @@ test('drag-and-drop: files dropped on a pane upload; folders and busy panes are 
   };
   drag(p.el, 'dragenter', [fileItem('a.txt')]);
   ok(p.el.classList.contains('drop-target'), 'pane highlights as a drop target');
-  ok(p.el.getAttribute('data-drop-msg') === 'Drop to upload', 'instruction shown');
+  ok(/^Drop to upload.*(\$HOME|home folder).*file browser/i.test(p.el.getAttribute('data-drop-msg')),
+     'plain SSH drop names the home folder and explains how to select a directory');
   const ev = drag(p.el, 'drop', [fileItem('a.txt'), dirItem('src'), fileItem('b.bin')]);
   ok(ev.defaultPrevented, 'drop handled (browser does not navigate)');
   ok(!p.el.classList.contains('drop-target'), 'highlight cleared');
@@ -8993,18 +8976,20 @@ test('a failed move after upload says where the file is and why', async () => {
   const env = await mkEnv([{action: 'config', response: {restrict_hosts: false, connections: []}}]);
   const win = env.win;
   const d = (err, u) => win.describeFinalizeError(err, u);
-  const u = {destDir: '/srv/www', currentTmp: '.websh-tmp-abc'};
+  const u = {destDir: '/srv/www', currentTmp: '.websh-tmp-abc', currentFile: 'doc.pdf'};
   ok(/\/srv\/www no longer exists/.test(d('no such file or directory', u)),
      'missing folder named; got ' + d('no such file or directory', u));
   ok(/no permission to write to \/srv\/www/.test(d('Permission denied', u)), 'permission');
-  ok(/no permission to write to \/srv\/www/.test(d('Read-only file system', u)), 'read-only');
-  ok(/\.websh-tmp-abc/.test(d('Permission denied', u)), 'tells where the bytes are');
+  ok(/Read-only file system.*\/srv\/www/.test(d('Read-only file system', u)),
+     'the read-only filesystem error and target directory are preserved');
+  ok(/\.websh-tmp-abc/.test(d('Permission denied', u)), 'names the possible staged copy');
   ok(/not ready yet/.test(d('control socket not ready', u)), 'side channel');
-  ok(/moved to \/srv\/www \(finalize exit 1: boom\)/.test(d('finalize exit 1: boom', u)),
+  ok(/placement unconfirmed \(finalize exit 1: boom\).*\/srv\/www.*doc\.pdf/.test(d('finalize exit 1: boom', u)),
      'unknown reasons are passed through; got ' + d('finalize exit 1: boom', u));
   ok(/the current directory/.test(d('Permission denied', {currentTmp: 't'})),
      'no chosen folder → the pane cwd wording');
-  ok(/moved to/.test(d(new TypeError('Failed to fetch'), u)), 'an Error object is handled too');
+  ok(/placement unconfirmed.*Failed to fetch.*doc\.pdf.*\.websh-tmp-abc/.test(d(new TypeError('Failed to fetch'), u)),
+     'a lost reply leaves both names available for verification');
   cleanup(env);
 });
 
@@ -9018,9 +9003,11 @@ test('file browser: an upload whose move fails shows the server reason in the st
   win.showFileBrowser(p.id);
   await sleep(40);
   win.fbStartUpload([fakeFile('a.txt', 3)]);
-  await sleep(60);
-  const text = $(win, 'fbXfer').querySelector('.fb-xfer-text').textContent;
-  ok(/Upload failed: saved to your home folder/.test(text) && /\/home\/alice no longer exists/.test(text),
+  const strip = $(win, 'fbXfer').querySelector('.fb-xfer-text');
+  await until(() => /Upload failed/.test(strip.textContent));
+  const text = strip.textContent;
+  ok(/Upload failed: placement unconfirmed/.test(text) && /\/home\/alice no longer exists/.test(text) &&
+     /a\.txt.*\.websh-tmp-/.test(text) && !/saved to your home folder/i.test(text),
      'reason and folder in the strip; got ' + JSON.stringify(text));
   cleanup(env);
 });

@@ -400,7 +400,11 @@ function proxy_pass($url, $body) {
 }
 
 function proxy_upload($url) {
-    $len = isset($_SERVER['CONTENT_LENGTH']) ? intval($_SERVER['CONTENT_LENGTH']) : 0;
+    // Zero is a real empty first piece. Never synthesize it from
+    // a missing length (for example a chunked body).
+    $declared = isset($_SERVER['CONTENT_LENGTH']) ? (string) $_SERVER['CONTENT_LENGTH'] : '';
+    if (!preg_match('/^[0-9]+$/D', $declared)) proxy_body_error(400, 'invalid Content-Length');
+    $len = intval($declared);
     $in = fopen('php://input', 'rb');
     if (!$in) {
         header('HTTP/1.1 500 Internal Server Error');
