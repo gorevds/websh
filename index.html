@@ -520,7 +520,9 @@
     .fb-up:disabled{opacity:.3;cursor:default}
     .fb-up:hover{color:var(--tx);border-color:var(--dim)}
     .fb-list{flex:1;overflow-y:auto;padding:4px 0;min-height:180px}
-    .fb-row{display:flex;align-items:center;gap:8px;padding:7px 14px;cursor:pointer;font-size:13px;transition:.1s}
+    /* Keep every entry searchable and keyboard-accessible while deferring
+       offscreen layout. Reserve the 16px icon height plus row padding. */
+    .fb-row{display:flex;align-items:center;gap:8px;padding:7px 14px;cursor:pointer;font-size:13px;transition:background .1s;content-visibility:auto;contain-intrinsic-block-size:auto 16px}
     /* Selection checkbox. Dim until the row is hovered or something is
        selected, so an ordinary browse isn't a column of empty boxes. */
     .fb-ck{flex-shrink:0;width:14px;height:14px;margin:0;accent-color:var(--ac);cursor:pointer;opacity:.35;transition:opacity .12s}

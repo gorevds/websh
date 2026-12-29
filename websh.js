@@ -12,15 +12,6 @@ function $(id){ return document.getElementById(id) }
 // so dynamically built buttons (pane bar, search bar, file rows) use the
 // same set as the static markup instead of ad-hoc emoji/glyphs.
 function ic(name){ return '<svg class="ic"><use href="#i-' + name + '"></use></svg>' }
-function icEl(name){
-  const SVG = 'http://www.w3.org/2000/svg';
-  let svg = document.createElementNS(SVG, 'svg');
-  svg.setAttribute('class', 'ic');
-  let use = document.createElementNS(SVG, 'use');
-  use.setAttribute('href', '#i-' + name);
-  svg.appendChild(use);
-  return svg;
-}
 // HTML-escape for BOTH text and attribute context. The old
 // textContent->innerHTML trick only covered & < > - a remote filename
 // containing a double quote could then close an attribute and add its
@@ -9512,7 +9503,7 @@ function renderFbEntries(entries, absPath, skipped = 0) {
   // navigation (or a delete) would aim an action at a different file.
   _fbSel.clear();
   _fbSelAnchor = null;
-  list.innerHTML = '';
+  let rows = document.createDocumentFragment();
   if (absPath !== '/') {
     let parent = absPath.lastIndexOf('/') > 0
       ? absPath.substring(0, absPath.lastIndexOf('/')) : '/';
@@ -9522,7 +9513,7 @@ function renderFbEntries(entries, absPath, skipped = 0) {
     row.dataset.parent = '1';
     row.addEventListener('click', () => loadFbDir(parent));
     makeFbRowKeyboardable(row);
-    list.appendChild(row);
+    rows.appendChild(row);
   }
   for (let e of sortFbEntries(entries)) {
     let fullPath = absPath.endsWith('/') ? absPath + e.name : absPath + '/' + e.name;
@@ -9560,15 +9551,16 @@ function renderFbEntries(entries, absPath, skipped = 0) {
     }
     wireFbRow(row, fullPath, e.name, e.type);
     makeFbRowKeyboardable(row);
-    list.appendChild(row);
+    rows.appendChild(row);
   }
   if (skipped || !entries.length) {
     let m = document.createElement('div');
     m.className = 'fb-msg';
     m.textContent = skipped ? skipped + (skipped === 1 ? ' name hidden' : ' names hidden') +
       '. Use the terminal to access filenames the browser cannot identify safely.' : 'Empty directory';
-    list.appendChild(m);
+    rows.appendChild(m);
   }
+  list.replaceChildren(rows);
   // Apply the dotfile toggle and any active name filter to the fresh rows.
   applyFbVisibility();
 }
@@ -9601,11 +9593,37 @@ function fbRowIsDir(row) {
   return row.dataset.type === 'd' || row.dataset.dirlink === '1';
 }
 
-function makeFbRow(type, name, size, mtime, o) {
-  let row = document.createElement('div');
+// Parse the static controls once per kind of row. Only detached,
+// empty templates are shared across listings, never a path or listener.
+const fbRowTemplates = new Map();
+function fbRowTemplate(icon, dirLink, noActions) {
+  let key = noActions ? 'parent' : dirLink ? 'dirLink' : icon;
+  let row = fbRowTemplates.get(key);
+  if (row) return row;
+  row = document.createElement('div');
   row.className = 'fb-row';
+  if (dirLink) { row.dataset.dirlink = '1'; row.title = 'Link to a folder'; }
+  // The empty controls on ".." keep the metadata columns aligned.
+  row.innerHTML =
+    (noActions ? '<span class="fb-ck-sp" style="width:14px;flex-shrink:0"></span>'
+               : '<input type="checkbox" class="fb-ck" tabindex="-1">') +
+    '<span class="fb-ic">' + ic(icon) + '</span>' +
+    '<span class="fb-nm">' +
+      (dirLink ? '<span class="fb-lnk" title="Link to a folder">' + ic('link') + '</span>' : '') +
+    '</span><span class="fb-sz"></span><span class="fb-dt"></span>' +
+    '<span class="fb-act">' + (noActions ? '' :
+      '<button type="button" class="fb-ren" data-fb-ren title="Rename">' + ic('pencil') + '</button>' +
+      '<button type="button" class="fb-del" data-fb-del title="Delete">' + ic('close') + '</button>') +
+    '</span>';
+  fbRowTemplates.set(key, row);
+  return row;
+}
+
+function makeFbRow(type, name, size, mtime, o) {
   let dirLink = !!(o && o.dirLink);
-  let icon = ic(type === 'd' || dirLink ? 'folder' : type === 'l' ? 'link' : 'file');
+  let noActions = !!(o && o.noActions);
+  let icon = type === 'd' || dirLink ? 'folder' : type === 'l' ? 'link' : 'file';
+  let row = fbRowTemplate(icon, dirLink, noActions).cloneNode(true);
   let sizeStr = '';
   if (size !== null && size !== undefined) {
     if (size < 1024) sizeStr = size + ' B';
@@ -9613,40 +9631,16 @@ function makeFbRow(type, name, size, mtime, o) {
     else if (size < 1073741824) sizeStr = (size / 1048576).toFixed(1) + ' MB';
     else sizeStr = (size / 1073741824).toFixed(1) + ' GB';
   }
-  // Rename + delete live in a fixed-width group at the far right, after
-  // the metadata columns. The ".." row gets no buttons, but the empty
-  // group keeps its width so the size/date columns stay aligned.
+  // Keep all remote-controlled values out of the HTML parser.
   row.dataset.type = type;
-  if (dirLink) { row.dataset.dirlink = '1'; row.title = 'Link to a folder'; }
-  row.innerHTML =
-    (o && o.noActions ? '<span class="fb-ck-sp" style="width:14px;flex-shrink:0"></span>'
-                      : '<input type="checkbox" class="fb-ck" tabindex="-1">') +
-    '<span class="fb-ic">' + icon + '</span>' +
-    '<span class="fb-nm">' + esc(name) +
-      (dirLink ? '<span class="fb-lnk" title="Link to a folder">' + ic('link') + '</span>' : '') +
-    '</span>' +
-    '<span class="fb-sz">' + esc(sizeStr) + '</span>' +
-    '<span class="fb-dt">' + esc(fbDate(mtime)) + '</span>' +
-    '<span class="fb-act"></span>';
-  // The action buttons carry the (remote-controlled) filename in an
-  // attribute, so they are built with the DOM API: setAttribute never
-  // parses markup, whatever the name contains.
-  if (!(o && o.noActions)) {
-    let acts = row.querySelector('.fb-act');
-    for (let [cls, attr, title, glyph] of [
-        ['fb-ren', 'data-fb-ren', 'Rename', 'pencil'],
-        ['fb-del', 'data-fb-del', 'Delete', 'close']]) {
-      let b = document.createElement('button');
-      b.type = 'button'; b.className = cls;
-      b.setAttribute(attr, '');
-      b.title = title;
-      b.setAttribute('aria-label', title + ' ' + name);
-      b.appendChild(icEl(glyph));
-      acts.appendChild(b);
-    }
+  row.querySelector('.fb-nm').prepend(name);
+  row.querySelector('.fb-sz').textContent = sizeStr;
+  row.querySelector('.fb-dt').textContent = fbDate(mtime);
+  if (!noActions) {
+    row.querySelector('.fb-ck').setAttribute('aria-label', 'Select ' + name);
+    row.querySelector('.fb-ren').setAttribute('aria-label', 'Rename ' + name);
+    row.querySelector('.fb-del').setAttribute('aria-label', 'Delete ' + name);
   }
-  let ck = row.querySelector('.fb-ck');
-  if (ck) ck.setAttribute('aria-label', 'Select ' + name);
   // The visibility pass (dotfile toggle + name filter) reads the name here.
   row.dataset.name = name;
   return row;
@@ -10005,6 +9999,12 @@ function fbVisibleRows() {
 function syncFbSel() {
   let list = $('fbList'), bar = $('fbSel');
   if (!list || !bar) return;
+  // A fresh listing or an unselected filter change has no row state
+  // to reconcile. Clearing a previous selection still repaints it.
+  if (!_fbSel.size && !list.classList.contains('has-sel')) {
+    bar.classList.add('h');
+    return;
+  }
   // Drop names that are no longer on screen (filtered out, or gone from
   // the listing) - acting on them would act on something unseen.
   let onScreen = new Set(fbVisibleRows().map(r => r.dataset.name));
